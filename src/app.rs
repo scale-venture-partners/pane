@@ -56,6 +56,8 @@ pub enum Msg {
     AgentGone(String),
     /// A fresh read of the sessions started outside pane, and what could not be read.
     Sessions(Vec<Agent>, Vec<String>),
+    /// A fresh read of the Linear issues.
+    Linear(Result<Vec<Item>, String>),
 }
 
 /// Which of the three columns has the keyboard.
@@ -158,6 +160,7 @@ pub struct App {
     /// Imported sessions the user dismissed, by id.
     dismissed: HashSet<String>,
     import_error: Option<String>,
+    linear_error: Option<String>,
     /// Column widths in percent: issues, agents, PRs, details.
     pub weights: [u16; 4],
     pub detail_area: Rect,
@@ -196,9 +199,10 @@ pub struct App {
 }
 
 pub fn group_order(items: &[Item]) -> Vec<usize> {
+    let groups: Vec<String> = items.iter().map(Item::group).collect();
     let mut latest: HashMap<&str, chrono::DateTime<chrono::Utc>> = HashMap::new();
-    for i in items {
-        let e = latest.entry(i.repo_full.as_str()).or_insert(i.updated_at);
+    for (i, g) in items.iter().zip(&groups) {
+        let e = latest.entry(g.as_str()).or_insert(i.updated_at);
         if i.updated_at > *e {
             *e = i.updated_at;
         }
@@ -206,9 +210,9 @@ pub fn group_order(items: &[Item]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..items.len()).collect();
     idx.sort_by(|&a, &b| {
         let (x, y) = (&items[a], &items[b]);
-        latest[y.repo_full.as_str()]
-            .cmp(&latest[x.repo_full.as_str()])
-            .then_with(|| x.repo_full.cmp(&y.repo_full))
+        latest[groups[b].as_str()]
+            .cmp(&latest[groups[a].as_str()])
+            .then_with(|| groups[a].cmp(&groups[b]))
             .then_with(|| y.updated_at.cmp(&x.updated_at))
     });
     idx
@@ -255,6 +259,7 @@ impl App {
             compose_chips: vec![],
             dismissed: HashSet::new(),
             import_error: None,
+            linear_error: None,
             weights: [20, 22, 24, 34],
             detail_area: Rect::default(),
             body_area: Rect::default(),
@@ -391,8 +396,17 @@ impl App {
             return;
         }
         let (tx, item) = (self.tx.clone(), item.clone());
+        let linear = self
+            .cfg
+            .linear
+            .clone()
+            .filter(|_| item.source == gh::Source::Linear);
         tokio::spawn(async move {
-            let r = gh::fetch_detail(&item).await.map_err(|e| format!("{e:#}"));
+            let r = match &linear {
+                Some(cfg) => crate::linear::fetch_detail(cfg, &item).await,
+                None => gh::fetch_detail(&item).await,
+            }
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Detail(item.id, r));
         });
     }
@@ -518,7 +532,10 @@ impl App {
         else {
             return;
         };
-        for r in gh::extract_refs(body, &pr.repo_full) {
+        let refs = gh::extract_refs(body, &pr.repo_full)
+            .into_iter()
+            .chain(gh::linear_idents(body));
+        for r in refs {
             if !pr.closes.contains(&r) {
                 pr.closes.push(r);
             }
@@ -612,13 +629,18 @@ impl App {
                     }
                 }
                 self.ensure_detail();
-                self.schedule_refreshes(acted.repo_full, acted.item_id, ACTION_REFRESH_AT);
+                if acted.repo_full.is_empty() {
+                    self.refresh.notify_one();
+                } else {
+                    self.schedule_refreshes(acted.repo_full, acted.item_id, ACTION_REFRESH_AT);
+                }
             }
             Msg::ActionDone(_, Err(e)) => self.set_status(e, true),
             Msg::AgentStarted(id, pid) => self.on_agent_started(id, pid),
             Msg::AgentDone(id, r) => self.on_agent_done(id, r),
             Msg::AgentGone(id) => self.on_agent_gone(id),
             Msg::Sessions(list, errors) => self.on_sessions(list, errors),
+            Msg::Linear(r) => self.on_linear(r),
         }
         !tick || self.tick_needs_redraw()
     }
@@ -715,12 +737,19 @@ impl App {
             .collect();
         match only_repo {
             None => {
+                let linear: Vec<Item> = self
+                    .issues
+                    .iter()
+                    .filter(|i| i.source == gh::Source::Linear)
+                    .cloned()
+                    .collect();
                 self.prs = snap.prs;
                 self.issues = snap.issues;
+                self.issues.extend(linear);
             }
             Some(repo) => {
                 for (list, new) in [(&mut self.prs, snap.prs), (&mut self.issues, snap.issues)] {
-                    list.retain(|i| i.repo_full != repo);
+                    list.retain(|i| i.source == gh::Source::Linear || i.repo_full != repo);
                     list.extend(new);
                 }
             }
@@ -979,6 +1008,10 @@ impl App {
         let Some(item) = self.selected_item() else {
             return;
         };
+        if item.source == gh::Source::Linear {
+            self.run_linear(op, item);
+            return;
+        }
         let acted = Acted {
             repo_full: item.repo_full.clone(),
             item_id: item.id.clone(),
@@ -1006,12 +1039,55 @@ impl App {
             op,
             merge_guard,
         };
-        self.set_status(format!("running on {}#{}…", item.repo, item.number), false);
+        self.set_status(format!("running on {}…", item.short()), false);
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let r = gh::run_action(&req).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::ActionDone(acted, r));
         });
+    }
+
+    /// Comment on or close a Linear issue; GitHub's other actions do not apply to it.
+    fn run_linear(&mut self, op: Op, item: Item) {
+        let Some(cfg) = self.cfg.linear.clone() else {
+            return;
+        };
+        let ends_as = matches!(op, Op::Close).then_some("CLOSED");
+        let acted = Acted {
+            repo_full: String::new(),
+            item_id: item.id.clone(),
+            ends_as,
+            draft: None,
+        };
+        let tx = self.tx.clone();
+        self.set_status(format!("running on {}…", item.short()), false);
+        tokio::spawn(async move {
+            let r = match op {
+                Op::Comment(body) => crate::linear::comment(&cfg, &item, &body).await,
+                Op::Close => crate::linear::close(&cfg, &item).await,
+                _ => Err(anyhow::anyhow!("that action is for GitHub pull requests")),
+            }
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::ActionDone(acted, r));
+        });
+    }
+
+    /// Replaces the Linear issues with a fresh read; GitHub's stay as they are.
+    fn on_linear(&mut self, r: Result<Vec<Item>, String>) {
+        match r {
+            Ok(items) => {
+                self.linear_error = None;
+                self.issues.retain(|i| i.source != gh::Source::Linear);
+                self.issues.extend(items);
+                self.ensure_selection();
+            }
+            Err(e) => {
+                if self.linear_error.as_ref() != Some(&e) {
+                    self.set_status(e.clone(), true);
+                }
+                self.linear_error = Some(e);
+            }
+        }
     }
 
     fn confirm(&mut self, op: Op) {
@@ -1340,6 +1416,9 @@ mod tests {
             default_branch: "main".into(),
             rabbit: None,
             closes: vec![],
+            source: crate::gh::Source::Github,
+            ident: String::new(),
+            mine: false,
         }
     }
 
@@ -2182,6 +2261,189 @@ mod tests {
             app.prs.iter().find(|p| p.id == "a1").unwrap().closes.len(),
             2
         );
+    }
+
+    fn linear_item(ident: &str, repo_full: &str, closes: &[&str]) -> Item {
+        let mut i = item("SCA", 1, 1);
+        i.id = format!("lin-{ident}");
+        i.kind = Kind::Issue;
+        i.title = format!("linear {ident}");
+        i.url = format!("https://linear.app/x/issue/{ident}");
+        i.repo = ident.split('-').next().unwrap().into();
+        i.repo_full = repo_full.into();
+        i.source = crate::gh::Source::Linear;
+        i.ident = ident.into();
+        i.mine = true;
+        i.closes = closes.iter().map(|c| c.to_string()).collect();
+        i
+    }
+
+    #[tokio::test]
+    async fn a_prs_title_naming_a_linear_issue_links_the_two() {
+        let mut app = loaded_app();
+        app.issues.push(linear_item("SCA-7", "o/a", &[]));
+        app.prs.iter_mut().find(|p| p.id == "a2").unwrap().closes = vec!["SCA-7".into()];
+        app.jump_to(Pane::Prs, "a2");
+        assert_eq!(app.links.issues, ["lin-SCA-7"]);
+        app.jump_to(Pane::Issues, "lin-SCA-7");
+        assert_eq!(app.sel_pr.as_deref(), Some("a2"));
+        assert_eq!(app.selected.as_deref(), Some("lin-SCA-7"));
+    }
+
+    #[tokio::test]
+    async fn a_linear_issue_with_an_attached_pr_links_from_its_side() {
+        let mut app = loaded_app();
+        app.issues.push(linear_item("SCA-8", "o/a", &["o/a#1"]));
+        app.jump_to(Pane::Issues, "lin-SCA-8");
+        assert_eq!(
+            app.links.prs,
+            ["a1"],
+            "attached through Linear's GitHub integration"
+        );
+        app.jump_to(Pane::Prs, "a1");
+        assert_eq!(app.links.issues, ["lin-SCA-8"]);
+    }
+
+    #[tokio::test]
+    async fn agents_link_to_a_linear_issue_through_its_pr_or_their_own_text() {
+        let mut app = loaded_app();
+        app.issues.push(linear_item("SCA-9", "o/a", &["o/a#2"]));
+        app.agents
+            .push(agent_on("on_pr", "a2", State::Running, 100));
+        let mut talker = agent_on("talker", "zz", State::Done, 50);
+        talker.origin.item_id = String::new();
+        talker.refs = vec!["SCA-9".into()];
+        app.agents.push(talker);
+        app.jump_to(Pane::Issues, "lin-SCA-9");
+        assert_eq!(
+            app.links.agents,
+            ["on_pr", "talker"],
+            "by the PR, and by naming it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_linear_origin_is_labelled_with_its_identifier() {
+        let i = linear_item("SCA-10", "o/a", &[]);
+        let o = Origin::of(&i);
+        assert_eq!(o.label(), "SCA-10");
+        assert_eq!(o.item_id, "lin-SCA-10");
+        assert!(!o.is_pr && o.repo_full == "o/a");
+    }
+
+    #[tokio::test]
+    async fn an_agent_on_a_linear_issue_needs_a_repository_and_gets_the_issue_as_context() {
+        let (mut app, _rx) = no_checkout_app();
+        app.issues.push(linear_item("SCA-11", "", &[]));
+        app.jump_to(Pane::Issues, "lin-SCA-11");
+        assert_eq!(app.start_agents("fix it".into(), vec!["claude".into()]), 0);
+        let status = app.status.as_ref().unwrap();
+        assert!(
+            status.error && status.text.contains("linear.team_repos.SCA"),
+            "{}",
+            status.text
+        );
+        app.issues.retain(|i| i.id != "lin-SCA-11");
+        app.issues.push(linear_item("SCA-11", "o/a", &[]));
+        app.jump_to(Pane::Issues, "lin-SCA-11");
+        assert_eq!(app.start_agents("fix it".into(), vec!["claude".into()]), 1);
+        assert_eq!(app.agents[0].origin.label(), "SCA-11");
+        let p = runner::build_prompt(&linear_item("SCA-11", "o/a", &[]), "fix it", true);
+        assert!(
+            p.starts_with("Context: Linear issue SCA-11 \"linear SCA-11\""),
+            "{p}"
+        );
+        assert!(p.contains("The code is in o/a"));
+    }
+
+    #[tokio::test]
+    async fn github_refreshes_keep_the_linear_issues() {
+        let mut app = loaded_app();
+        app.on_linear(Ok(vec![linear_item("SCA-1", "o/a", &[])]));
+        assert_eq!(app.issues.len(), 1);
+        app.update(Msg::List(Ok(Snapshot {
+            prs: vec![item("a", 1, 1)],
+            issues: vec![],
+            rate_remaining: None,
+        })));
+        assert!(
+            app.issues.iter().any(|i| i.ident == "SCA-1"),
+            "a full refresh keeps Linear's"
+        );
+        app.update(Msg::RepoList("o/a".into(), Ok(Snapshot::default())));
+        assert!(
+            app.issues.iter().any(|i| i.ident == "SCA-1"),
+            "so does a repo refresh"
+        );
+        app.on_linear(Ok(vec![linear_item("SCA-2", "o/a", &[])]));
+        let idents: Vec<&str> = app.issues.iter().map(|i| i.ident.as_str()).collect();
+        assert_eq!(idents, ["SCA-2"], "Linear's own list is replaced");
+    }
+
+    #[tokio::test]
+    async fn a_linear_error_is_shown_once_and_keeps_the_old_issues() {
+        let mut app = loaded_app();
+        app.on_linear(Ok(vec![linear_item("SCA-1", "", &[])]));
+        app.on_linear(Err("Linear: bad key".into()));
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+        app.status = None;
+        app.on_linear(Err("Linear: bad key".into()));
+        assert!(app.status.is_none(), "not repeated every refresh");
+        assert_eq!(app.issues.len(), 1);
+        app.on_linear(Ok(vec![]));
+        assert!(app.issues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_mine_filter_counts_linear_issues_assigned_to_you() {
+        let mut app = loaded_app();
+        app.viewer = Some("will".into());
+        let mut mine = linear_item("SCA-3", "", &[]);
+        mine.author = "someone else".into();
+        let mut theirs = linear_item("SCA-4", "", &[]);
+        theirs.mine = false;
+        theirs.author = "will".into();
+        app.issues = vec![mine, theirs];
+        app.mine = true;
+        let shown: Vec<String> = app
+            .visible_of(Tab::Issues)
+            .iter()
+            .map(|i| i.ident.clone())
+            .collect();
+        assert_eq!(
+            shown,
+            ["SCA-3"],
+            "assignment decides for Linear, not the author's name"
+        );
+    }
+
+    #[tokio::test]
+    async fn linear_teams_are_their_own_groups_apart_from_github_repos() {
+        let mut app = loaded_app();
+        let mut gh_issue = item("SCA", 5, 1);
+        gh_issue.kind = Kind::Issue;
+        gh_issue.id = "gh-sca".into();
+        app.issues = vec![gh_issue, linear_item("SCA-5", "o/SCA", &[])];
+        let order = group_order(&app.issues);
+        let groups: Vec<String> = order.iter().map(|i| app.issues[*i].group()).collect();
+        assert_eq!(groups.len(), 2);
+        assert_ne!(groups[0], groups[1], "same name, different tracker");
+    }
+
+    #[tokio::test]
+    async fn a_prs_description_naming_a_linear_issue_links_it() {
+        let mut app = loaded_app();
+        app.issues.push(linear_item("SCA-6", "", &[]));
+        app.add_body_refs("a1", "Implements sca-6? No: SCA-6, per the plan");
+        assert!(app
+            .prs
+            .iter()
+            .find(|p| p.id == "a1")
+            .unwrap()
+            .closes
+            .contains(&"SCA-6".to_string()));
+        app.jump_to(Pane::Prs, "a1");
+        assert_eq!(app.links.issues, ["lin-SCA-6"]);
     }
 
     #[tokio::test]

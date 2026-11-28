@@ -61,6 +61,9 @@ fn item(kind: Kind, s: Spec) -> Item {
         default_branch: "main".into(),
         rabbit: None,
         closes: vec![],
+        source: crate::gh::Source::Github,
+        ident: String::new(),
+        mine: false,
         head: if kind == Kind::Pr && s.number == 482 {
             "mira/upload-rate-limit".to_string()
         } else if kind == Kind::Pr {
@@ -492,6 +495,65 @@ pub fn snapshot() -> Snapshot {
             i.comments = count;
         }
     }
+    // Linear issues next to GitHub's: one linked to a PR from each side, one with no code yet.
+    let linear =
+        |ident: &str, title: &str, mins: i64, repo_full: &str, closes: &[&str], state: &str| {
+            let team = ident.split('-').next().unwrap_or("").to_string();
+            let number = ident
+                .rsplit('-')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            Item {
+                id: format!("linear-{ident}"),
+                kind: Kind::Issue,
+                number,
+                title: title.into(),
+                url: format!("https://linear.app/acme/issue/{ident}"),
+                repo: team,
+                repo_full: repo_full.into(),
+                author: "mira-k".into(),
+                updated_at: Utc::now() - Duration::minutes(mins),
+                draft: false,
+                review: None,
+                ci: Ci::None,
+                gone: None,
+                labels: vec![label(state, "f2c94c")],
+                head: String::new(),
+                base: String::new(),
+                comments: 0,
+                default_branch: String::new(),
+                rabbit: None,
+                closes: closes.iter().map(|c| c.to_string()).collect(),
+                source: crate::gh::Source::Linear,
+                ident: ident.into(),
+                mine: true,
+            }
+        };
+    issues.push(linear(
+        "SCA-2101",
+        "Per-key rate limits for the upload API",
+        90,
+        "acme/lumen-api",
+        &["acme/lumen-api#482"],
+        "In Progress",
+    ));
+    issues.push(linear(
+        "SCA-2102",
+        "Settings page redesign follow-ups",
+        200,
+        "acme/lumen-web",
+        &["acme/lumen-web#1207"],
+        "In Review",
+    ));
+    issues.push(linear(
+        "SCA-2103",
+        "Evaluate Redis cluster options for quotas",
+        600,
+        "",
+        &[],
+        "Todo",
+    ));
     // PRs that close demo issues, so the issue, agent and PR columns link up.
     for (pr, closes) in [
         (479, "acme/lumen-api#475"),

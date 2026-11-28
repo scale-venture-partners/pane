@@ -158,7 +158,8 @@ fn item_line(
     if !prefix.is_empty() {
         spans.push(Span::styled(prefix.to_string(), DIM));
     }
-    let num = format!("#{:<5}", i.number);
+    let label = i.ref_label();
+    let num = format!("{label:<w$}", w = label.chars().count().max(5) + 1);
     let right = if show_author {
         format!("  {} · {:>4}", i.author, age(i.updated_at, Utc::now()))
     } else {
@@ -580,7 +581,7 @@ fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         if let Some(i) = app.item_by_id(id) {
             out.push(Line::from(vec![
                 label("Issue"),
-                Span::styled(format!("{}#{} ", i.repo, i.number), Color::Blue),
+                Span::styled(format!("{} ", i.short()), Color::Blue),
                 Span::raw(truncate(&one_line(&i.title, 200), width.saturating_sub(18))),
             ]));
         }
@@ -710,25 +711,34 @@ fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
     let mut sel_row = None;
     let mut sel_group_head = false;
     let mut last_repo = String::new();
+    let groups: std::collections::HashMap<String, String> = app
+        .items_of(tab)
+        .iter()
+        .map(|i| (i.id.clone(), i.group()))
+        .collect();
     let tree = app.visible_rows_of(tab);
     let visible: Vec<&Item> = tree.iter().map(|(i, _)| *i).collect();
     let mut group_counts: std::collections::HashMap<&str, usize> = Default::default();
     for i in &visible {
         if i.gone.is_none() {
-            *group_counts.entry(i.repo_full.as_str()).or_default() += 1;
+            *group_counts.entry(groups[&i.id].as_str()).or_default() += 1;
         }
-        group_counts.entry(i.repo_full.as_str()).or_default();
+        group_counts.entry(groups[&i.id].as_str()).or_default();
     }
     let sel = app.sel_of(tab).cloned();
     for (i, prefix) in &tree {
-        if i.repo_full != last_repo {
-            last_repo = i.repo_full.clone();
+        if groups[&i.id] != last_repo {
+            last_repo = groups[&i.id].clone();
             let head = Line::from(vec![
                 Span::styled(
-                    format!(" {}", i.repo),
+                    if i.source == crate::gh::Source::Linear {
+                        format!(" {} · Linear", i.repo)
+                    } else {
+                        format!(" {}", i.repo)
+                    },
                     Style::new().bold().fg(Color::Yellow),
                 ),
-                Span::styled(format!("  {}", group_counts[i.repo_full.as_str()]), DIM),
+                Span::styled(format!("  {}", group_counts[groups[&i.id].as_str()]), DIM),
             ]);
             rows.push(ListItem::new(head));
             ids.push(None);
@@ -991,7 +1001,14 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         .border_style(border)
         .title(Line::from(vec![
             Span::styled(format!(" {kind} "), Style::new().bold()),
-            Span::styled(format!("{}#{} ", item.repo_full, item.number), Color::Blue),
+            Span::styled(
+                if item.source == crate::gh::Source::Linear {
+                    format!("{} ", item.ident)
+                } else {
+                    format!("{}#{} ", item.repo_full, item.number)
+                },
+                Color::Blue,
+            ),
         ]));
     let inner = block.inner(area);
     app.detail_area = area;
@@ -1126,10 +1143,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 crate::gh::Op::Draft => "Convert to draft".to_string(),
                 crate::gh::Op::Comment(_) => "Comment".to_string(),
             };
-            let target = app
-                .selected_item()
-                .map(|i| format!("{}#{}", i.repo, i.number))
-                .unwrap_or_default();
+            let target = app.selected_item().map(|i| i.short()).unwrap_or_default();
             Line::from(vec![
                 Span::styled(
                     format!(" {what} {target}? "),
@@ -1447,6 +1461,9 @@ mod tests {
             default_branch: "main".into(),
             rabbit: None,
             closes: vec![],
+            source: crate::gh::Source::Github,
+            ident: String::new(),
+            mine: false,
         }
     }
 
@@ -2059,6 +2076,32 @@ mod tests {
         assert!(out.contains("please fix the build"));
         assert!(out.contains("Should I fix it or skip it?"));
         assert!(out.contains("you") && out.contains("codex"));
+    }
+
+    #[tokio::test]
+    async fn linear_issues_show_their_identifier_and_team_group_beside_github_issues() {
+        let mut app = app_with_items();
+        let mut l = sample(1, "SCA", Ci::None);
+        l.kind = Kind::Issue;
+        l.id = "lin1".into();
+        l.title = "Plan the quota rollout".into();
+        l.repo = "SCA".into();
+        l.repo_full = String::new();
+        l.source = crate::gh::Source::Linear;
+        l.ident = "SCA-2101".into();
+        l.mine = true;
+        app.issues = vec![l];
+        app.set_pane(Pane::Issues);
+        let out = render(&mut app, 100, 14);
+        assert!(out.contains("SCA · Linear"), "{out}");
+        assert!(
+            out.contains("SCA-2101") && out.contains("Plan the quota rollout"),
+            "{out}"
+        );
+        assert!(!out.contains("#1  "), "no GitHub-style number");
+        app.open_goto();
+        let out = render(&mut app, 120, 24);
+        assert!(out.contains("SCA-2101"), "go-to names it by identifier too");
     }
 
     #[tokio::test]

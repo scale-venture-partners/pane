@@ -107,6 +107,7 @@ Optional file at `~/.config/pane/config.toml` (or `$XDG_CONFIG_HOME/pane/config.
 | `[agents.<name>]` | none | add or override a backend: `command = [...]`, see [Agents](#agents) |
 | `claude_prompt` | `"Rebase this PR on its base branch and fix any failing checks."` | default prompt for the repair action |
 | `issue_prompt` | implement the issue and open a PR | default prompt when starting an agent on an issue |
+| `[linear]` | off | show Linear issues next to GitHub's; see [Linear](#linear) |
 | `import_sessions` | `true` | show sessions started outside pane, from Claude Code, Codex and pi |
 | `import_days` | `7` | sessions with no activity for this many days are not shown |
 | `[sources.<name>]` | none | extra session source: `command = [...]` printing JSON; optional `backend` label, `spawn = [...]` to start runs, `resume = [...]` to message them |
@@ -126,6 +127,27 @@ When both `orgs` and `repos` are empty, pane shows items that involve you.
 | `--check` | print the URL of every item pane would show, then exit; handy for verifying a config |
 | `-V`, `--version` | print the version |
 | `-h`, `--help` | usage |
+
+## Linear
+
+A `[linear]` table adds Linear as a second source of issues, in the same Issues column (grouped by team, each row showing its identifier such as `SCA-2101`):
+
+```toml
+[linear]
+# The key comes from $LINEAR_API_KEY, or from a command (a password manager, say):
+# api_key_cmd = ["op", "read", "op://Private/Linear/credential"]
+assigned_to_me = true        # open issues assigned to you (the default)
+teams = ["SCA"]              # also every open issue of these teams
+[linear.team_repos]
+SCA = "my-org/my-repo"       # where agents work for a team's issues
+```
+
+- **Links:** a PR links to a Linear issue when its title, branch or description names the identifier (`SCA-2101`, `sca-2101-fix-it`), or when Linear's GitHub integration has attached the PR to the issue; an agent links to it when it was started from the issue or its last reply names it. Everything else about the chain works as for GitHub issues: the other columns follow, and `g` finds it by identifier.
+- **Details:** the description, state, labels, assignee and comments of the selected issue.
+- **Actions:** `c` comments on the issue and `x` marks it done (it moves to the team's first completed state, after a confirmation). Approve, merge and the draft toggle are for GitHub PRs.
+- **Agents:** `n` on a Linear issue starts an agent in the repository the issue's attached PR, or `team_repos`, names; with neither, pane says what to set. The prompt gives the agent the issue's identifier and URL.
+- **Filters:** `i` (only mine) counts the issues assigned to you for Linear, and `/` filters by identifier and title like any other row.
+- **Needs:** `curl`, and a Linear API key (Linear: Settings → Security & access → Personal API keys).
 
 ## Agents
 
@@ -171,7 +193,7 @@ When a run ends, pane refreshes that item's checks, reviews and diff right away 
 
 ## Security and privacy
 
-- pane talks only to GitHub, through your `gh` login. It has no telemetry and stores no credentials.
+- pane talks to GitHub through your `gh` login and, if you turn it on, to Linear with an API key that it reads from an environment variable or a command at each refresh. It has no telemetry and stores no credentials. Linear requests go through `curl`, with the key passed on stdin so it never appears in the process list.
 - Links are opened only if they are `http://` or `https://`; anything else in a check or PR URL is refused.
 - **Agents run autonomously on content you did not write.** A PR's or issue's title, description, comments and code can contain text aimed at steering the agent. pane tells it to treat that content as untrusted, and the `claude` and `codex` presets run in a restricted permission mode (the `pi` preset runs with whatever your own pi settings allow), but none of this is a guarantee. Use agents on PRs you trust, and review what they pushed. Keep `claude_worktree = true` (the default) so a bad run cannot touch your working copy.
 - Run logs in `~/.local/state/pane/logs/` contain the full prompt and the agent's output, and agent records in `~/.local/state/pane/agents/` contain the prompt.

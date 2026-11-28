@@ -76,8 +76,14 @@ impl App {
     }
 
     pub fn matches(&self, tab: Tab, i: &Item) -> bool {
-        if self.mine && self.viewer.as_deref() != Some(i.author.as_str()) {
-            return false;
+        if self.mine {
+            let mine = match i.source {
+                crate::gh::Source::Linear => i.mine,
+                crate::gh::Source::Github => self.viewer.as_deref() == Some(i.author.as_str()),
+            };
+            if !mine {
+                return false;
+            }
         }
         let filter = self.filter_of(tab);
         if filter.is_empty() {
@@ -350,18 +356,17 @@ impl App {
             .collect()
     }
 
+    /// Whether the PR and the issue refer to each other, from either side.
+    pub fn pr_closes(&self, pr: &Item, issue: &Item) -> bool {
+        pr.closes.contains(&issue.key()) || issue.closes.contains(&pr.key())
+    }
+
     /// Issues a PR is linked to: the ones it closes and the one an agent working on it started from.
     fn issues_of_pr(&self, pr: &Item) -> Vec<&Item> {
         let mut out: Vec<&Item> = vec![];
-        for key in &pr.closes {
-            if let Some(i) = self
-                .issues
-                .iter()
-                .find(|i| i.gone.is_none() && &i.key() == key)
-            {
-                if !out.iter().any(|o| o.id == i.id) {
-                    out.push(i);
-                }
+        for i in &self.issues {
+            if i.gone.is_none() && self.pr_closes(pr, i) && !out.iter().any(|o| o.id == i.id) {
+                out.push(i);
             }
         }
         for a in self.agents.iter().filter(|a| !a.archived) {
@@ -386,7 +391,7 @@ impl App {
         let mut prs: Vec<String> = self
             .prs
             .iter()
-            .filter(|p| p.gone.is_none() && p.closes.contains(&issue.key()))
+            .filter(|p| p.gone.is_none() && self.pr_closes(p, issue))
             .map(|p| p.id.clone())
             .collect();
         for a in &agents {
@@ -474,7 +479,7 @@ impl App {
         let item_row = |pane: Pane, i: &Item| GotoRow {
             pane,
             id: i.id.clone(),
-            title: format!("{}#{} {}", i.repo, i.number, i.title.replace('\n', " ")),
+            title: format!("{} {}", i.short(), i.title.replace('\n', " ")),
             note: format!("{} · {}", i.author, i.gone.clone().unwrap_or_default()),
             linked: linked(pane, &i.id),
         };

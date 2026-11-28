@@ -8,6 +8,7 @@ mod demo;
 mod detail;
 mod diff;
 mod gh;
+mod linear;
 mod markdown;
 mod runner;
 mod sessions;
@@ -110,6 +111,12 @@ async fn main() -> Result<()> {
                 .map_err(|e| format!("{e:#}"));
                 if list_tx.send(Msg::List(r)).is_err() {
                     break;
+                }
+                if let Some(linear) = &list_cfg.linear {
+                    let r = linear::fetch(linear).await.map_err(|e| format!("{e:#}"));
+                    if list_tx.send(Msg::Linear(r)).is_err() {
+                        break;
+                    }
                 }
             }
         });

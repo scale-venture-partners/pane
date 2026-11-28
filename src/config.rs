@@ -31,6 +31,35 @@ pub struct SourceCmd {
     pub backend: Option<String>,
 }
 
+/// Linear as a second source of issues, next to GitHub's. Turned on by having a `[linear]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinearCfg {
+    /// Environment variable that holds a Linear API key.
+    pub api_key_env: String,
+    /// A command that prints the key, used instead of the environment variable when set.
+    pub api_key_cmd: Option<Vec<String>>,
+    /// Show the open issues assigned to you.
+    pub assigned_to_me: bool,
+    /// Also show every open issue of these team keys (`SCA`).
+    pub teams: Vec<String>,
+    /// The GitHub repository (`owner/name`) agents work in for a team's issues, for issues with
+    /// no attached pull request that says so.
+    pub team_repos: BTreeMap<String, String>,
+}
+
+impl Default for LinearCfg {
+    fn default() -> Self {
+        Self {
+            api_key_env: "LINEAR_API_KEY".into(),
+            api_key_cmd: None,
+            assigned_to_me: true,
+            teams: vec![],
+            team_repos: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -61,6 +90,8 @@ pub struct Config {
     pub issue_prompt: String,
     /// Extra session sources by name, read the same way as the built-in ones.
     pub sources: BTreeMap<String, SourceCmd>,
+    /// Linear issues next to GitHub's; absent means off.
+    pub linear: Option<LinearCfg>,
     /// Show sessions started outside pane, from Claude Code, Codex and pi.
     pub import_sessions: bool,
     /// Finished sessions older than this many days are not shown.
@@ -86,6 +117,7 @@ impl Default for Config {
             issue_prompt: "Implement this issue on a new branch and open a pull request for it."
                 .into(),
             sources: BTreeMap::new(),
+            linear: None,
             import_sessions: true,
             import_days: 7,
             repo_roots: [
@@ -225,6 +257,17 @@ impl Config {
                 || s.resume.as_ref().is_some_and(Vec::is_empty)
         }) {
             bail!("sources.{name}.spawn and resume must not be empty");
+        }
+        if let Some(l) = &self.linear {
+            if l.api_key_cmd.as_ref().is_some_and(Vec::is_empty) {
+                bail!("linear.api_key_cmd must not be empty");
+            }
+            if !l.assigned_to_me && l.teams.is_empty() {
+                bail!("linear shows nothing: set assigned_to_me or list teams");
+            }
+            if let Some((team, repo)) = l.team_repos.iter().find(|(_, r)| !r.contains('/')) {
+                bail!("linear.team_repos.{team} must be owner/name, got {repo:?}");
+            }
         }
         if self.import_days == 0 {
             bail!("import_days must be at least 1");
@@ -441,5 +484,23 @@ mod tests {
         assert!(!c.is_remote("plain") && !c.is_remote("claude"));
         let bad: Config = toml::from_str("[sources.x]\ncommand = [\"l\"]\nspawn = []").unwrap();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn a_linear_table_turns_linear_on_with_sensible_defaults() {
+        assert!(Config::default().linear.is_none());
+        let c: Config =
+            toml::from_str("[linear]\nteams = [\"SCA\"]\n[linear.team_repos]\nSCA = \"o/api\"")
+                .unwrap();
+        c.validate().unwrap();
+        let l = c.linear.unwrap();
+        assert_eq!(l.api_key_env, "LINEAR_API_KEY");
+        assert!(l.assigned_to_me);
+        assert_eq!(l.team_repos["SCA"], "o/api");
+        let none: Config = toml::from_str("[linear]\nassigned_to_me = false").unwrap();
+        assert!(none.validate().is_err(), "it would show nothing");
+        let bad: Config = toml::from_str("[linear.team_repos]\nSCA = \"api\"").unwrap();
+        assert!(bad.validate().is_err());
+        assert!(toml::from_str::<Config>("[linear]\nbogus = 1").is_err());
     }
 }

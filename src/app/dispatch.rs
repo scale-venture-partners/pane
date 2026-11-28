@@ -76,9 +76,7 @@ impl App {
                 a.origin.item_id == item.id
                     || a.refs.contains(&item.key())
                     || self.prs.iter().any(|p| {
-                        p.gone.is_none()
-                            && p.closes.contains(&item.key())
-                            && self.agent_matches(a, p)
+                        p.gone.is_none() && self.pr_closes(p, item) && self.agent_matches(a, p)
                     })
             }
             Kind::Pr => {
@@ -93,7 +91,7 @@ impl App {
                         && !a.origin.item_id.is_empty()
                         && self
                             .item_by_id(&a.origin.item_id)
-                            .is_some_and(|i| item.closes.contains(&i.key())))
+                            .is_some_and(|i| self.pr_closes(item, i)))
             }
         }
     }
@@ -312,7 +310,7 @@ impl App {
                 self.mode = Mode::Compose(Box::new(Compose {
                     area: TextArea::with_text(&text),
                     target: Target::New,
-                    title: format!("New agent on {}#{}", item.repo, item.number),
+                    title: format!("New agent on {}", item.short()),
                     backends,
                     chosen,
                 }));
@@ -366,6 +364,17 @@ impl App {
             );
             return false;
         };
+        if item.source == crate::gh::Source::Linear && item.repo_full.is_empty() {
+            let team = item.repo.clone();
+            self.set_status(
+                format!(
+                    "no repository is known for {}: attach a pull request to it in Linear, or set linear.team_repos.{team}",
+                    item.ident
+                ),
+                true,
+            );
+            return false;
+        }
         if self.backend_busy(&item.id, &backend) {
             let what = if item.kind == Kind::Pr { "PR" } else { "issue" };
             self.set_status(format!("{backend} is already running on this {what}"), true);

@@ -38,11 +38,16 @@ impl Origin {
     }
 
     pub fn of(item: &Item) -> Self {
+        let linear = item.source == crate::gh::Source::Linear;
         Self {
             item_id: item.id.clone(),
-            repo: item.repo.clone(),
+            repo: if linear {
+                item.ident.clone()
+            } else {
+                item.repo.clone()
+            },
             repo_full: item.repo_full.clone(),
-            number: item.number,
+            number: if linear { 0 } else { item.number },
             is_pr: item.kind == Kind::Pr,
             url: item.url.clone(),
         }
