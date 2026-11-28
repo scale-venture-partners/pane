@@ -14,8 +14,14 @@ repos = ["octocat/hello-world"]
 
 # With both lists empty, pane shows items that involve you.
 
-# The Claude action (press r on a PR). The prompt can be edited before each run.
+# The agent used when a prompt does not start with @name. Built in: claude, codex, pi.
+# agent = "claude"
+
+# The repair action (press r on a PR). The prompt can be edited before each run.
 claude_prompt = "Rebase this PR on its base branch and fix any failing checks."
+
+# Default prompt when pressing n on an issue.
+# issue_prompt = "Implement this issue on a new branch and open a pull request for it."
 
 # Branches other than the default one that PRs may be merged into even without an open PR
 # for that branch (exact names or `prefix*`).
@@ -24,13 +30,19 @@ claude_prompt = "Rebase this PR on its base branch and fix any failing checks."
 # Prompt for the CodeRabbit action (press t on a PR with open CodeRabbit threads).
 # coderabbit_prompt = "..."
 
-# Extra arguments passed to `claude`. `claude -p` cannot ask for approval, so the default
+# Extra arguments passed to the built-in `claude` backend. `claude -p` cannot ask for approval, so the default
 # uses auto mode, which approves routine actions on its own. Use [] to rely only on your
 # own Claude settings, or "acceptEdits" to allow file edits only.
 claude_args = ["--permission-mode", "auto"]
 
-# Run each job in its own git worktree so your checkout is untouched.
+# Run each agent in its own git worktree so your checkout is untouched.
 claude_worktree = true
 
 # Directories searched for local clones of the repos you act on.
 repo_roots = ["~/code", "~/src"]
+
+# Add or override an agent backend. Keep these tables last: a table swallows the keys after it.
+# The command takes the prompt on stdin, or in any argument that contains {prompt}, and works in
+# the current directory.
+# [agents.mine]
+# command = ["my-agent", "--non-interactive", "{prompt}"]

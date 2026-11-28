@@ -1,6 +1,16 @@
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// How to run one agent backend: a command that takes the prompt and works in the current
+/// directory. `{prompt}` in an argument is replaced by the prompt; without it, the prompt is
+/// written to stdin.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCmd {
+    pub command: Vec<String>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -22,8 +32,14 @@ pub struct Config {
     /// Extra arguments for `claude`. `claude -p` has nobody to approve prompts, so the default
     /// is auto mode, which approves routine actions on its own.
     pub claude_args: Vec<String>,
-    /// Run Claude in its own git worktree so your checkout is left alone.
+    /// Run agents in their own git worktree so your checkout is left alone.
     pub claude_worktree: bool,
+    /// Backend used when a prompt does not start with `@name`.
+    pub agent: String,
+    /// Backends by name, added to (or overriding) the built-in `claude`, `codex` and `pi`.
+    pub agents: BTreeMap<String, AgentCmd>,
+    /// Default prompt when starting an agent on an issue.
+    pub issue_prompt: String,
     /// Directories searched for local checkouts of the repos you act on.
     pub repo_roots: Vec<String>,
 }
@@ -40,6 +56,10 @@ impl Default for Config {
             coderabbit_prompt: "Work through the unresolved CodeRabbit review threads on this PR. List them with `gh api graphql` (reviewThreads); each CodeRabbit comment has a 'Prompt for AI Agents' section you can follow. For each thread decide whether the comment is valid: fix the valid ones in code, and reply on the thread in one sentence saying what you changed or why you disagree. Resolve every thread you handled (the `resolveReviewThread` mutation), run the project's checks, then push.".into(),
             claude_args: vec!["--permission-mode".into(), "auto".into()],
             claude_worktree: true,
+            agent: "claude".into(),
+            agents: BTreeMap::new(),
+            issue_prompt: "Implement this issue on a new branch and open a pull request for it."
+                .into(),
             repo_roots: [
                 "~/code",
                 "~/src",
@@ -85,7 +105,48 @@ impl Config {
             })
     }
 
+    /// The command for backend `name`: a configured one, else a built-in preset.
+    pub fn backend(&self, name: &str) -> Option<Vec<String>> {
+        if let Some(c) = self.agents.get(name) {
+            return Some(c.command.clone());
+        }
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        match name {
+            "claude" => {
+                let mut v = strs(&["claude", "-p"]);
+                v.extend(self.claude_args.iter().cloned());
+                Some(v)
+            }
+            "codex" => Some(strs(&["codex", "exec", "--approve-for-me", "-"])),
+            "pi" => Some(strs(&["pi", "-p", "{prompt}"])),
+            _ => None,
+        }
+    }
+
+    /// Names of every usable backend, for messages.
+    pub fn backend_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = ["claude", "codex", "pi"].map(String::from).to_vec();
+        v.extend(self.agents.keys().cloned());
+        v.sort();
+        v.dedup();
+        v
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if self.backend(&self.agent).is_none() {
+            bail!(
+                "agent {:?} is not defined; add an [agents.{}] table or use one of {}",
+                self.agent,
+                self.agent,
+                self.backend_names().join(", ")
+            );
+        }
+        if let Some((name, _)) = self.agents.iter().find(|(_, c)| c.command.is_empty()) {
+            bail!("agents.{name}.command must not be empty");
+        }
+        if self.issue_prompt.trim().is_empty() {
+            bail!("issue_prompt must not be empty");
+        }
         if self.refresh_secs < 15 {
             bail!("refresh_secs must be at least 15 to stay within GitHub rate limits");
         }
@@ -202,6 +263,46 @@ mod tests {
             allow_merge_into: vec![" ".into()],
             ..Config::default()
         };
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn presets_cover_the_common_clis() {
+        let c = Config::default();
+        assert_eq!(
+            c.backend("claude").unwrap(),
+            ["claude", "-p", "--permission-mode", "auto"]
+        );
+        assert_eq!(c.backend("codex").unwrap()[0], "codex");
+        assert!(c.backend("pi").unwrap().contains(&"{prompt}".to_string()));
+        assert!(c.backend("nope").is_none());
+    }
+
+    #[test]
+    fn a_configured_backend_overrides_a_preset_and_adds_new_ones() {
+        let c: Config = toml::from_str(
+            "agent = \"mine\"\n[agents.mine]\ncommand = [\"my-agent\", \"--go\"]\n[agents.pi]\ncommand = [\"pi\", \"-p\"]",
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.backend("mine").unwrap(), ["my-agent", "--go"]);
+        assert_eq!(c.backend("pi").unwrap(), ["pi", "-p"]);
+        assert!(c.backend_names().contains(&"mine".to_string()));
+    }
+
+    #[test]
+    fn an_undefined_default_agent_is_rejected() {
+        let c = Config {
+            agent: "ghost".into(),
+            ..Config::default()
+        };
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("ghost") && e.contains("claude"), "{e}");
+    }
+
+    #[test]
+    fn an_empty_backend_command_is_rejected() {
+        let c: Config = toml::from_str("[agents.x]\ncommand = []").unwrap();
         assert!(c.validate().is_err());
     }
 }

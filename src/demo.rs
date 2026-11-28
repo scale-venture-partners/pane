@@ -1,13 +1,14 @@
 //! Fictional data for `pane --demo`: lets anyone try the UI, and powers the README screenshots.
 
-use crate::app::{ClaudeRun, RunState};
+use crate::agents::{now_secs, Agent, Origin, State};
 use crate::diff;
 use crate::gh::{
     parse_hex, Check, Ci, Comment, Detail, Item, Kind, Label, Rabbit, RabbitThread, Snapshot,
 };
 use chrono::{Duration, Utc};
 use std::collections::HashMap;
-use std::time::{Duration as StdDuration, Instant};
+use std::path::PathBuf;
+use std::time::Instant;
 
 const ORG: &str = "acme";
 
@@ -840,54 +841,136 @@ pub fn details(snap: &Snapshot) -> HashMap<String, Detail> {
     out
 }
 
-fn ago(secs: u64) -> Instant {
-    let now = Instant::now();
-    now.checked_sub(StdDuration::from_secs(secs)).unwrap_or(now)
-}
-
-/// A finished Claude repair on one PR and a running one on another, keyed by item id.
-pub fn runs(snap: &Snapshot) -> HashMap<String, ClaudeRun> {
-    let id = |n: u64| {
-        snap.prs
-            .iter()
-            .find(|i| i.number == n)
-            .map(|i| i.id.clone())
-            .unwrap_or_default()
+/// Agents in every state, spread over the demo PRs and issues, newest activity first.
+pub fn agents(prs: &[Item], issues: &[Item]) -> Vec<Agent> {
+    let now = now_secs();
+    let find = |repo: &str, n: u64| {
+        prs.iter()
+            .chain(issues.iter())
+            .find(|i| i.repo == repo && i.number == n)
+            .expect("demo item exists")
     };
-    let prompt = "Rebase this PR on its base branch and fix any failing checks.";
-    let mut out = HashMap::new();
-    out.insert(
-        id(1207),
-        ClaudeRun {
-            repo: "lumen-web".into(),
-            repo_full: "acme/lumen-web".into(),
-            number: 1207,
-            prompt: prompt.into(),
-            started: ago(260),
-            finished: Some(ago(70)),
-            state: RunState::Done(0),
-            log: "~/.local/state/pane/claude/lumen-web-pr1207-1794245349.log".into(),
-            kept_worktree: None,
-            summary: Some(
-                "Rebased `liam/settings-redesign` onto `main` (two conflicts in `SettingsPage.tsx`; kept both sets of changes) and fixed the failing **unit-tests** check:\n\n- `SettingsForm` called `useRouter` outside a provider, so I wrapped it in the test harness\n- updated 3 snapshots for the new layout\n\nAll 5 checks pass locally. Pushed with `--force-with-lease`.".into(),
-            ),
-        },
-    );
-    out.insert(
-        id(471),
-        ClaudeRun {
-            repo: "lumen-api".into(),
-            repo_full: "acme/lumen-api".into(),
-            number: 471,
-            prompt: prompt.into(),
-            started: ago(75),
-            finished: None,
-            state: RunState::Running,
-            log: "~/.local/state/pane/claude/lumen-api-pr471-1794245401.log".into(),
-            kept_worktree: None,
-            summary: None,
-        },
-    );
+    let log = |name: &str| PathBuf::from(format!("~/.local/state/pane/logs/{name}.log"));
+    let make = |backend: &str,
+                repo: &str,
+                n: u64,
+                prompt: &str,
+                state: State,
+                started: u64,
+                ended: Option<u64>,
+                report: Option<&str>,
+                summary: Option<&str>| {
+        let item = find(repo, n);
+        let mut a = Agent::new(
+            format!("demo-{repo}-{n}-{started}"),
+            backend.into(),
+            prompt.into(),
+            Origin::of(item),
+            log(&format!("{repo}-{n}")),
+            now - started,
+        );
+        a.state = state;
+        a.finished_at = ended.map(|e| now - e);
+        a.report = report.map(Into::into);
+        a.summary = summary.map(Into::into);
+        a
+    };
+    let repair = "Rebase this PR on its base branch and fix any failing checks.";
+    let mut out = vec![
+        make(
+            "claude",
+            "lumen-api",
+            482,
+            repair,
+            State::NeedsInput,
+            900,
+            Some(600),
+            Some("should the limit apply per key or per account?"),
+            Some("The rate limiter is keyed by API key today, but the upload quota in `billing.py` is per account.\n\nWhich one do you want the limit to follow?\n\nneeds input: should the limit apply per key or per account?"),
+        ),
+        make(
+            "codex",
+            "lumen-web",
+            1211,
+            "Investigate why the settings page flashes on load and fix it.",
+            State::NeedsInput,
+            1500,
+            Some(1100),
+            Some("the flash comes from two competing themes; keep the system theme or the saved one?"),
+            Some("Two providers set the theme on mount.\n\nneeds input: the flash comes from two competing themes; keep the system theme or the saved one?"),
+        ),
+        make(
+            "pi",
+            "harbor",
+            96,
+            "Resolve the merge conflicts with main.",
+            State::Failed,
+            2400,
+            Some(2300),
+            Some("no write access to the fork's branch"),
+            Some("failed: no write access to the fork's branch"),
+        ),
+        make(
+            "claude",
+            "lumen-web",
+            1207,
+            repair,
+            State::Done,
+            260,
+            Some(70),
+            Some("rebased onto main and fixed the failing unit-tests check"),
+            Some("Rebased `liam/settings-redesign` onto `main` (two conflicts in `SettingsPage.tsx`; kept both sets of changes) and fixed the failing **unit-tests** check:\n\n- `SettingsForm` called `useRouter` outside a provider, so I wrapped it in the test harness\n- updated 3 snapshots for the new layout\n\nAll 5 checks pass locally. Pushed with `--force-with-lease`.\n\nresult: rebased onto main and fixed the failing unit-tests check"),
+        ),
+        make(
+            "codex",
+            "lumen-api",
+            475,
+            "Implement this issue on a new branch and open a pull request for it.",
+            State::Done,
+            4000,
+            Some(3500),
+            Some("opened a PR that adds the retry header"),
+            Some("Added a `Retry-After` header to 429 responses and a test.\n\nresult: opened a PR that adds the retry header"),
+        ),
+        make(
+            "claude",
+            "lumen-api",
+            471,
+            repair,
+            State::Running,
+            75,
+            None,
+            None,
+            None,
+        ),
+        make(
+            "pi",
+            "harbor",
+            94,
+            "Implement this issue on a new branch and open a pull request for it.",
+            State::Running,
+            340,
+            None,
+            None,
+            None,
+        ),
+        make(
+            "claude",
+            "docs",
+            305,
+            "Draft the section this issue asks for and push it to a branch.",
+            State::Done,
+            90_000,
+            Some(89_000),
+            Some("wrote the section and pushed docs/upload-limits"),
+            Some("result: wrote the section and pushed docs/upload-limits"),
+        ),
+    ];
+    // The codex run on issue 475 opened PR 479, so it shows under both.
+    let linked = find("lumen-api", 479).url.clone();
+    if let Some(a) = out.iter_mut().find(|a| a.origin.number == 475) {
+        a.prs.push(linked);
+    }
     out
 }
 
@@ -962,16 +1045,27 @@ mod tests {
     }
 
     #[test]
-    fn demo_runs_cover_one_finished_and_one_running() {
+    fn demo_agents_cover_every_group_and_backend() {
         let snap = snapshot();
-        let runs = runs(&snap);
-        assert_eq!(runs.len(), 2);
-        let states: Vec<bool> = runs
-            .values()
-            .map(|r| matches!(r.state, RunState::Running))
-            .collect();
-        assert!(states.contains(&true) && states.contains(&false));
-        assert!(runs.keys().all(|k| !k.is_empty()));
+        let list = agents(&snap.prs, &snap.issues);
+        for state in [
+            State::Running,
+            State::NeedsInput,
+            State::Done,
+            State::Failed,
+        ] {
+            assert!(list.iter().any(|a| a.state == state), "{state:?}");
+        }
+        for backend in ["claude", "codex", "pi"] {
+            assert!(list.iter().any(|a| a.backend == backend), "{backend}");
+        }
+        assert!(list.iter().all(|a| !a.id.is_empty() && a.origin.number > 0));
+        let ids: std::collections::HashSet<_> = list.iter().map(|a| &a.id).collect();
+        assert_eq!(ids.len(), list.len(), "ids are unique");
+        assert!(
+            list.iter().any(|a| !a.origin.is_pr && !a.prs.is_empty()),
+            "an issue run that opened a PR"
+        );
     }
 
     #[test]

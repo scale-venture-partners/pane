@@ -1,6 +1,6 @@
 //! Builds the right-hand detail view for a PR or issue as styled lines.
 
-use crate::app::{ClaudeRun, RunState};
+use crate::agents::{Agent, State};
 use crate::diff;
 use crate::gh::{Ci, Detail, Item, Kind};
 use crate::markdown;
@@ -175,63 +175,89 @@ fn stats_line(d: &Detail) -> Line<'static> {
 
 const REPLY_LINES: usize = 14;
 
-/// The PR's Claude run: progress while it runs, Claude's reply and where to find the rest after.
-fn claude_section(run: &ClaudeRun, spinner: &str, width: usize) -> Vec<Line<'static>> {
-    let attention = run.kept_worktree.is_some();
-    let status = match &run.state {
-        RunState::Running => Span::styled(
-            format!(
-                "{spinner} running {}",
-                short_duration(run.started.elapsed().as_secs())
-            ),
-            Color::Magenta,
-        ),
-        RunState::Done(0) if attention => {
-            Span::styled("! done, work left in a worktree", Color::Yellow)
-        }
-        RunState::Done(0) => Span::styled("✓ done", Color::Green),
-        RunState::Done(c) => Span::styled(format!("✗ exited {c}"), Color::Red),
-        RunState::Failed(_) => Span::styled("✗ could not run", Color::Red),
-    };
-    let mut extra = vec![status];
-    if let Some(done) = run.finished {
-        extra.push(Span::styled(
-            format!("  {} ago", short_duration(done.elapsed().as_secs())),
-            DIM,
-        ));
+/// Glyph and color for an agent's state.
+pub fn state_mark(a: &Agent, spinner: &str) -> (String, Color) {
+    match a.state {
+        State::Running => (spinner.to_string(), Color::Magenta),
+        State::NeedsInput => ("?".into(), Color::Yellow),
+        State::Done if a.kept_worktree.is_some() => ("!".into(), Color::Yellow),
+        State::Done => ("✓".into(), Color::Green),
+        State::Failed => ("✗".into(), Color::Red),
     }
-    let mut lines = vec![section("Claude", extra, width)];
+}
+
+fn ago_text(a: &Agent, now: u64) -> String {
+    format!("{} ago", short_duration(a.age_secs(now)))
+}
+
+/// One agent: progress while it runs, its reply and where to find the rest after.
+pub fn agent_section(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Line<'static>> {
+    let (glyph, color) = state_mark(a, spinner);
+    let status = match a.state {
+        State::Running => format!("{glyph} running {}", short_duration(a.age_secs(now))),
+        State::NeedsInput => format!("{glyph} needs input · press s to answer"),
+        State::Done if a.kept_worktree.is_some() => {
+            format!("{glyph} done, work left in a worktree")
+        }
+        State::Done => format!("{glyph} done"),
+        State::Failed => format!("{glyph} failed"),
+    };
+    let mut extra = vec![Span::styled(status, color)];
+    if a.finished_at.is_some() {
+        extra.push(Span::styled(format!("  {}", ago_text(a, now)), DIM));
+    }
+    let mut lines = vec![section(&format!("Agent · {}", a.backend), extra, width)];
     lines.push(Line::from(vec![
         Span::styled("› ", Color::Magenta),
-        Span::styled(run.prompt.clone(), Style::new().fg(DIM).italic()),
+        Span::styled(a.prompt.clone(), Style::new().fg(DIM).italic()),
     ]));
-    match &run.state {
-        RunState::Running => {}
-        RunState::Failed(e) => lines.push(Line::styled(e.clone(), Color::Red)),
-        RunState::Done(_) => {
-            lines.push(Line::raw(""));
-            match &run.summary {
-                Some(text) => {
-                    let md = markdown::render(text, width);
-                    let cut = md.len() > REPLY_LINES;
-                    lines.extend(md.into_iter().take(REPLY_LINES));
-                    if cut {
-                        lines.push(Line::styled("… rest of the reply is in the log", DIM));
-                    }
+    if a.state == State::Failed {
+        if let Some(e) = &a.error {
+            lines.push(Line::styled(e.clone(), Color::Red));
+        }
+    }
+    if !a.is_running() {
+        lines.push(Line::raw(""));
+        match &a.summary {
+            Some(text) => {
+                let md = markdown::render(text, width);
+                let cut = md.len() > REPLY_LINES;
+                lines.extend(md.into_iter().take(REPLY_LINES));
+                if cut {
+                    lines.push(Line::styled("… rest of the reply is in the log", DIM));
                 }
-                None => lines.push(Line::styled("claude printed nothing", DIM)),
             }
+            None => lines.push(Line::styled("the agent printed nothing", DIM)),
+        }
+    }
+    if !a.prs.is_empty() {
+        lines.push(Line::raw(""));
+        for url in &a.prs {
+            lines.push(Line::styled(
+                format!("opened or mentioned: {url}"),
+                Color::Cyan,
+            ));
         }
     }
     lines.push(Line::raw(""));
-    lines.push(Line::styled(format!("log: {}", run.log.display()), DIM));
-    if let Some(p) = &run.kept_worktree {
+    lines.push(Line::styled(format!("log: {}", a.log.display()), DIM));
+    if let Some(p) = &a.kept_worktree {
         lines.push(Line::styled(
             format!("worktree kept: {}", p.display()),
             Color::Yellow,
         ));
     }
     lines
+}
+
+/// An older agent on the same item, on one line.
+fn agent_line(a: &Agent, spinner: &str, now: u64, width: usize) -> Line<'static> {
+    let (glyph, color) = state_mark(a, spinner);
+    let head = format!("{} · {} · {}", a.backend, ago_text(a, now), a.headline());
+    Line::from(vec![
+        Span::styled(format!("{glyph} "), color),
+        Span::styled(crate::ui::truncate(&head, width.saturating_sub(2)), DIM),
+    ])
 }
 
 fn severity_color(severity: &str) -> Color {
@@ -315,13 +341,20 @@ fn rabbit_section(
     }
 }
 
+/// The agents that touched an item, newest first, and what is needed to draw them.
+pub struct AgentsView<'a> {
+    pub list: &'a [&'a Agent],
+    pub spinner: &'a str,
+    pub now: u64,
+}
+
 pub fn build(
     item: &Item,
     d: &Detail,
     diff_text: Option<&str>,
     diff_err: Option<&str>,
     width: usize,
-    claude: Option<(&ClaudeRun, &str)>,
+    agents: AgentsView<'_>,
     merge_block: Option<&str>,
 ) -> DetailView {
     let mut t: Vec<Line<'static>> = vec![];
@@ -336,8 +369,18 @@ pub fn build(
         t.push(Line::styled(reason.to_string(), Color::Red));
     }
     t.push(Line::raw(""));
-    if let Some((run, spinner)) = claude {
-        t.extend(claude_section(run, spinner, width));
+    let AgentsView { list, spinner, now } = agents;
+    if let Some((newest, older)) = list.split_first() {
+        t.extend(agent_section(newest, spinner, now, width));
+        for a in older.iter().take(4) {
+            t.push(agent_line(a, spinner, now, width));
+        }
+        if older.len() > 4 {
+            t.push(Line::styled(
+                format!("+{} older agents", older.len() - 4),
+                DIM,
+            ));
+        }
         t.push(Line::raw(""));
     }
 

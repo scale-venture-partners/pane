@@ -1,6 +1,9 @@
-use crate::claude;
+mod dispatch;
+
+use crate::agents::Agent;
 use crate::config::Config;
 use crate::gh::{self, ActionReq, Detail, Item, Op, Snapshot};
+use crate::runner;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -42,7 +45,11 @@ pub enum Msg {
     RepoList(String, Result<Snapshot, String>),
     /// Re-fetch one item's details (checks, reviews, diff) if it is on screen.
     RefreshDetail(String),
-    ClaudeDone(String, Result<claude::Outcome, String>),
+    /// An agent's process started.
+    AgentStarted(String, u32),
+    AgentDone(String, Result<runner::Outcome, String>),
+    /// A run that outlived pane has ended.
+    AgentGone(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,8 +63,12 @@ pub enum Mode {
     Filter,
     Comment,
     Confirm(Op),
-    /// Editing the prompt for the Claude action.
-    Claude,
+    /// Editing the prompt for a new agent run.
+    Agent,
+    /// Answering the agent with this id.
+    Answer(String),
+    /// Confirming a stop of the agent with this id.
+    StopAgent(String),
     Help,
 }
 
@@ -74,26 +85,6 @@ pub struct Acted {
 
 /// How long a locally known merge or close is trusted over GitHub's search index.
 const CLOSED_TRUST: Duration = Duration::from_secs(120);
-
-pub enum RunState {
-    Running,
-    Done(i32),
-    Failed(String),
-}
-
-/// The Claude run for one PR. A PR has at most one at a time; a new run replaces the old result.
-pub struct ClaudeRun {
-    pub repo: String,
-    pub repo_full: String,
-    pub number: u64,
-    pub prompt: String,
-    pub started: Instant,
-    pub finished: Option<Instant>,
-    pub state: RunState,
-    pub log: std::path::PathBuf,
-    pub kept_worktree: Option<std::path::PathBuf>,
-    pub summary: Option<String>,
-}
 
 pub struct Status {
     pub text: String,
@@ -128,8 +119,17 @@ pub struct App {
     pub file_rows: Vec<u16>,
     /// The selected item after it left the open list; kept on screen until you move off it.
     pub ghost: Option<Item>,
-    /// Keyed by item id.
-    pub runs: HashMap<String, ClaudeRun>,
+    pub agents: Vec<Agent>,
+    /// Keys act on the agents column rather than the PR and issue list.
+    pub focus_agents: bool,
+    pub agent_sel: Option<String>,
+    pub agent_state: ListState,
+    pub agent_row_ids: Vec<Option<String>>,
+    pub agent_area: Rect,
+    /// The agents column is drawn beside the list (a wide terminal); else it is a full-screen tab.
+    pub agents_column: bool,
+    /// Save agent records to disk; off in tests and demo mode.
+    pub persist_agents: bool,
     pub fresh: HashSet<String>,
     seen: HashMap<String, chrono::DateTime<chrono::Utc>>,
     pub last_ok: Option<Instant>,
@@ -151,7 +151,7 @@ pub struct App {
     pub quit: bool,
     pub wide: bool,
     pub list_area: Rect,
-    pub tab_areas: [Rect; 2],
+    pub tab_areas: [Rect; 3],
     tx: UnboundedSender<Msg>,
     refresh: Arc<Notify>,
 }
@@ -202,7 +202,14 @@ impl App {
             diff_row: 0,
             file_rows: vec![],
             ghost: None,
-            runs: HashMap::new(),
+            agents: vec![],
+            focus_agents: false,
+            agent_sel: None,
+            agent_state: ListState::default(),
+            agent_row_ids: vec![],
+            agent_area: Rect::default(),
+            agents_column: false,
+            persist_agents: false,
             fresh: HashSet::new(),
             seen: HashMap::new(),
             last_ok: None,
@@ -220,7 +227,7 @@ impl App {
             quit: false,
             wide: true,
             list_area: Rect::default(),
-            tab_areas: [Rect::default(); 2],
+            tab_areas: [Rect::default(); 3],
             tx,
             refresh,
         }
@@ -230,17 +237,12 @@ impl App {
         let snap = crate::demo::snapshot();
         let mut details = crate::demo::details(&snap);
         let diffs = crate::demo::diffs(&snap, &mut details);
-        let snap_for_runs = crate::gh::Snapshot {
-            prs: snap.prs.clone(),
-            issues: vec![],
-            rate_remaining: None,
-        };
         self.demo = true;
         self.viewer = Some("mira-k".into());
         self.rate = snap.rate_remaining;
+        self.agents = crate::demo::agents(&snap.prs, &snap.issues);
         self.prs = snap.prs;
         self.issues = snap.issues;
-        self.runs = crate::demo::runs(&snap_for_runs);
         self.details = details;
         let now = Instant::now();
         self.diffs = diffs.into_iter().map(|(k, v)| (k, (now, v))).collect();
@@ -250,16 +252,14 @@ impl App {
     }
 
     pub fn running_count(&self) -> usize {
-        self.runs
-            .values()
-            .filter(|r| matches!(r.state, RunState::Running))
-            .count()
+        self.agents.iter().filter(|a| a.is_running()).count()
     }
 
+    /// An agent is working on this item, so another must not start on it.
     pub fn is_busy(&self, item_id: &str) -> bool {
-        self.runs
-            .get(item_id)
-            .is_some_and(|r| matches!(r.state, RunState::Running))
+        self.agents
+            .iter()
+            .any(|a| a.is_running() && a.origin.item_id == item_id)
     }
 
     /// Why `item` must not be merged yet, or `None` if it may be. A PR into the default branch
@@ -285,96 +285,6 @@ impl App {
             || item.base == "master"
             || (!item.default_branch.is_empty() && item.base == item.default_branch)
             || self.cfg.allows_merge_into(&item.base)
-    }
-
-    /// Opens the prompt editor prefilled with `prompt`; Enter then runs it on the selected PR.
-    fn edit_claude_prompt(&mut self, prompt: String) {
-        if self.ghost_selected() {
-            self.set_status("no longer open: nothing to do", true);
-        } else if self.selected.is_some() {
-            self.input = prompt;
-            self.mode = Mode::Claude;
-        }
-    }
-
-    fn start_claude(&mut self, task: String) {
-        if self.demo {
-            self.set_status("demo mode: Claude is disabled", true);
-            return;
-        }
-        let Some(item) = self.selected_item() else {
-            return;
-        };
-        if self.is_busy(&item.id) {
-            self.set_status("claude is already running on this PR", true);
-            return;
-        }
-        let log = claude::log_path(&item);
-        self.runs.insert(
-            item.id.clone(),
-            ClaudeRun {
-                repo: item.repo.clone(),
-                repo_full: item.repo_full.clone(),
-                number: item.number,
-                prompt: task.clone(),
-                started: Instant::now(),
-                finished: None,
-                state: RunState::Running,
-                log: log.clone(),
-                kept_worktree: None,
-                summary: None,
-            },
-        );
-        self.open_detail();
-        let (tx, cfg, id) = (self.tx.clone(), self.cfg.clone(), item.id.clone());
-        tokio::spawn(async move {
-            let r = claude::run(cfg, item, task, log)
-                .await
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::ClaudeDone(id, r));
-        });
-    }
-
-    fn on_claude_done(&mut self, item_id: String, result: Result<claude::Outcome, String>) {
-        let Some(run) = self.runs.get_mut(&item_id) else {
-            return;
-        };
-        run.finished = Some(Instant::now());
-        let what = format!("{}#{}", run.repo, run.number);
-        let repo_full = run.repo_full.clone();
-        let ran = result.is_ok();
-        match result {
-            Ok(out) => {
-                run.state = RunState::Done(out.code);
-                run.kept_worktree = out.kept_worktree.clone();
-                run.summary = out.summary.clone();
-                let head = out
-                    .summary
-                    .as_deref()
-                    .and_then(|s| s.lines().next())
-                    .map(|l| format!(": {}", crate::ui::truncate(l, 110)))
-                    .unwrap_or_default();
-                if out.code == 0 {
-                    self.set_status(format!("claude done on {what}{head}"), false);
-                } else {
-                    let code = out.code;
-                    self.set_status(format!("claude exited {code} on {what}{head}"), true);
-                }
-            }
-            Err(e) => {
-                run.state = RunState::Failed(e.clone());
-                self.set_status(format!("claude could not run on {what}: {e}"), true);
-            }
-        }
-        // Even a failed or partial run may have pushed, and a push restarts CI: show the new
-        // checks soon instead of the old, passing ones.
-        if ran {
-            self.mark_stale(Some(&item_id));
-            if self.selected.as_deref() == Some(item_id.as_str()) {
-                self.ensure_detail();
-            }
-            self.schedule_refreshes(repo_full, item_id, CLAUDE_REFRESH_AT);
-        }
     }
 
     /// Time until the next scheduled refresh; `None` when none is scheduled (demo mode, or the
@@ -595,7 +505,13 @@ impl App {
         });
     }
 
+    fn focus_agent_list(&mut self) {
+        self.focus_agents = true;
+        self.ensure_agent_selection();
+    }
+
     fn switch_tab(&mut self, tab: Tab) {
+        self.focus_agents = false;
         if self.tab != tab {
             self.drop_ghost_unless(None);
             self.tab = tab;
@@ -693,7 +609,9 @@ impl App {
                 self.schedule_refreshes(acted.repo_full, acted.item_id, ACTION_REFRESH_AT);
             }
             Msg::ActionDone(_, Err(e)) => self.set_status(e, true),
-            Msg::ClaudeDone(id, r) => self.on_claude_done(id, r),
+            Msg::AgentStarted(id, pid) => self.on_agent_started(id, pid),
+            Msg::AgentDone(id, r) => self.on_agent_done(id, r),
+            Msg::AgentGone(id) => self.on_agent_gone(id),
         }
         !tick || self.tick_needs_redraw()
     }
@@ -888,10 +806,24 @@ impl App {
                     self.switch_tab(Tab::Prs);
                 } else if self.tab_areas[1].contains(pos) {
                     self.switch_tab(Tab::Issues);
+                } else if self.tab_areas[2].contains(pos) {
+                    self.focus_agent_list();
+                } else if self.agent_area.contains(pos) && (self.agents_column || self.focus_agents)
+                {
+                    let row = self.agent_state.offset() + (pos.y - self.agent_area.y) as usize;
+                    if let Some(Some(id)) = self.agent_row_ids.get(row).cloned() {
+                        let again = self.agent_sel.as_deref() == Some(id.as_str());
+                        self.focus_agents = true;
+                        self.select_agent(id);
+                        if again || !self.agents_column {
+                            self.go_linked();
+                        }
+                    }
                 } else if self.list_area.contains(pos) && (self.wide || !self.detail_open) {
                     let row = self.list_state.offset() + (pos.y - self.list_area.y) as usize;
                     if let Some(Some(id)) = self.row_ids.get(row).cloned() {
                         let again = self.selected.as_deref() == Some(id.as_str());
+                        self.focus_agents = false;
                         self.select(Some(id));
                         if self.wide || again {
                             self.open_detail();
@@ -931,7 +863,9 @@ impl App {
             Mode::Filter => self.on_key_filter(k),
             Mode::Comment => self.on_key_comment(k),
             Mode::Confirm(_) => self.on_key_confirm(k),
-            Mode::Claude => self.on_key_claude(k),
+            Mode::Agent => self.on_key_agent(k),
+            Mode::Answer(_) => self.on_key_answer(k),
+            Mode::StopAgent(_) => self.on_key_stop(k),
             Mode::Help => self.mode = Mode::Normal,
         }
     }
@@ -963,27 +897,6 @@ impl App {
                 self.mode = Mode::Normal;
                 if !body.trim().is_empty() {
                     self.run(Op::Comment(body));
-                }
-            }
-            KeyCode::Backspace => {
-                self.input.pop();
-            }
-            KeyCode::Char(c) => self.input.push(c),
-            _ => {}
-        }
-    }
-
-    fn on_key_claude(&mut self, k: KeyEvent) {
-        match k.code {
-            KeyCode::Esc => {
-                self.input.clear();
-                self.mode = Mode::Normal;
-            }
-            KeyCode::Enter => {
-                let task = std::mem::take(&mut self.input);
-                self.mode = Mode::Normal;
-                if !task.trim().is_empty() {
-                    self.start_claude(task);
                 }
             }
             KeyCode::Backspace => {
@@ -1068,14 +981,21 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Tab | KeyCode::BackTab => {
-                self.switch_tab(if is_pr { Tab::Issues } else { Tab::Prs })
+                if self.focus_agents {
+                    self.switch_tab(Tab::Prs)
+                } else if is_pr {
+                    self.switch_tab(Tab::Issues)
+                } else {
+                    self.focus_agent_list()
+                }
             }
             KeyCode::Char('1') => self.switch_tab(Tab::Prs),
             KeyCode::Char('2') => self.switch_tab(Tab::Issues),
-            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
-            KeyCode::Home => self.move_selection(isize::MIN / 2),
-            KeyCode::End => self.move_selection(isize::MAX / 2),
+            KeyCode::Char('3') => self.focus_agent_list(),
+            KeyCode::Char('j') | KeyCode::Down => self.move_focused(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_focused(-1),
+            KeyCode::Home => self.move_focused(isize::MIN / 2),
+            KeyCode::End => self.move_focused(isize::MAX / 2),
             KeyCode::PageDown | KeyCode::Char(' ') => {
                 if self.detail_open {
                     self.detail_scroll = self.detail_scroll.saturating_add(10);
@@ -1090,7 +1010,13 @@ impl App {
                     self.move_selection(-page);
                 }
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_detail(),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if self.focus_agents {
+                    self.go_linked();
+                } else {
+                    self.open_detail();
+                }
+            }
             KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
                 if self.detail_open {
                     self.detail_open = false;
@@ -1150,19 +1076,30 @@ impl App {
                     self.mode = Mode::Comment;
                 }
             }
-            KeyCode::Char('r') if is_pr => self.edit_claude_prompt(self.cfg.claude_prompt.clone()),
+            KeyCode::Char('r') if is_pr => self.edit_agent_prompt(self.cfg.claude_prompt.clone()),
             KeyCode::Char('t') if is_pr => {
                 let open = self
                     .selected_item()
                     .and_then(|i| i.rabbit)
                     .is_some_and(|r| r.unresolved > 0);
                 if open {
-                    self.edit_claude_prompt(self.cfg.coderabbit_prompt.clone());
+                    self.edit_agent_prompt(self.cfg.coderabbit_prompt.clone());
                 } else {
                     self.set_status("no unresolved CodeRabbit comments on this PR", true);
                 }
             }
+            KeyCode::Char('x') if self.focus_agents => self.end_agent(),
             KeyCode::Char('x') => self.confirm(Op::Close),
+            KeyCode::Char('g') => self.go_linked(),
+            KeyCode::Char('p') => self.jump_pending(),
+            KeyCode::Char('s') => self.edit_answer(),
+            KeyCode::Char('n') => {
+                let prefill = match self.dispatch_item() {
+                    Some(i) if i.kind == gh::Kind::Issue => self.cfg.issue_prompt.clone(),
+                    _ => String::new(),
+                };
+                self.edit_agent_prompt(prefill);
+            }
             KeyCode::Char('a') if is_pr => self.confirm(Op::Approve),
             KeyCode::Char('m') if is_pr => {
                 let blocked = self
@@ -1185,6 +1122,15 @@ impl App {
                 self.confirm(op)
             }
             _ => {}
+        }
+    }
+
+    /// Moves the selection in whichever pane has focus.
+    fn move_focused(&mut self, delta: isize) {
+        if self.focus_agents {
+            self.move_agent_selection(delta);
+        } else {
+            self.move_selection(delta);
         }
     }
 
@@ -1276,6 +1222,7 @@ fn copy(text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::{Origin, State};
     use crate::gh::{Ci, Kind};
     use chrono::{TimeZone, Utc};
 
@@ -1544,11 +1491,11 @@ mod tests {
     async fn claude_key_prefills_prompt_and_esc_cancels() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('r'));
-        assert!(matches!(app.mode, Mode::Claude));
+        assert!(matches!(app.mode, Mode::Agent));
         assert_eq!(app.input, Config::default().claude_prompt);
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.mode, Mode::Normal));
-        assert!(app.runs.is_empty());
+        assert!(app.agents.is_empty());
     }
 
     #[tokio::test]
@@ -1574,13 +1521,13 @@ mod tests {
         app.demo = true;
         press(&mut app, KeyCode::Char('r'));
         assert!(
-            matches!(app.mode, Mode::Claude),
+            matches!(app.mode, Mode::Agent),
             "demo mode still shows the prompt editor"
         );
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.mode, Mode::Normal));
         assert!(app.status.as_ref().is_some_and(|s| s.error));
-        assert!(app.runs.is_empty());
+        assert!(app.agents.is_empty());
 
         let mut app = loaded_app();
         app.update(Msg::List(Ok(Snapshot {
@@ -1609,113 +1556,426 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starting_claude_records_one_run_per_pr_and_opens_details() {
+    async fn starting_an_agent_records_one_run_per_item_and_opens_details() {
         let (mut app, mut rx) = no_checkout_app();
         assert!(!app.detail_open);
-        app.start_claude("do it".into());
+        app.start_agent("do it".into());
         assert!(app.detail_open, "the run is shown in the PR view");
         assert_eq!(app.running_count(), 1);
         assert!(app.is_busy("a2"));
-        assert_eq!(app.runs["a2"].prompt, "do it");
+        assert_eq!(app.agents[0].prompt, "do it");
+        assert_eq!(app.agents[0].backend, "claude");
 
-        app.start_claude("again".into());
-        assert_eq!(app.runs.len(), 1);
-        assert_eq!(app.runs["a2"].prompt, "do it", "second start is refused");
+        app.start_agent("again".into());
+        assert_eq!(app.agents.len(), 1, "second start is refused");
         assert!(app.status.as_ref().is_some_and(|s| s.error));
 
-        let Some(Msg::ClaudeDone(id, r)) = rx.recv().await else {
+        let Some(Msg::AgentDone(id, r)) = rx.recv().await else {
             panic!("no completion")
         };
-        assert_eq!(id, "a2");
+        assert_eq!(id, app.agents[0].id);
         assert!(
             r.is_err(),
             "no repo_roots, so the checkout lookup must fail"
         );
-        app.update(Msg::ClaudeDone(id, r));
+        app.update(Msg::AgentDone(id, r));
         assert!(!app.is_busy("a2"));
-        assert!(matches!(app.runs["a2"].state, RunState::Failed(_)));
-        assert!(app.runs["a2"].finished.is_some());
+        assert_eq!(app.agents[0].state, State::Failed);
+        assert!(app.agents[0].finished_at.is_some());
     }
 
     #[tokio::test]
-    async fn different_prs_can_run_at_once_and_a_finished_pr_can_rerun() {
+    async fn an_at_prefix_picks_the_backend_and_unknown_ones_are_refused() {
         let (mut app, _rx) = no_checkout_app();
-        app.start_claude("first".into());
+        assert_eq!(
+            app.split_backend("@codex fix it"),
+            ("codex".into(), "fix it".into())
+        );
+        assert_eq!(
+            app.split_backend("fix it"),
+            ("claude".into(), "fix it".into())
+        );
+        app.start_agent("@pi go".into());
+        assert_eq!(app.agents[0].backend, "pi");
+        assert_eq!(app.agents[0].prompt, "go");
         press(&mut app, KeyCode::Char('j'));
-        app.start_claude("second".into());
+        app.start_agent("@nope go".into());
+        assert_eq!(app.agents.len(), 1);
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error && status.text.contains("known: claude, codex, pi"));
+        app.start_agent("@pi".into());
+        assert_eq!(app.agents.len(), 1, "an empty task is refused");
+    }
+
+    fn outcome(code: i32) -> runner::Outcome {
+        runner::Outcome {
+            code,
+            kept_worktree: None,
+        }
+    }
+
+    fn log_with(name: &str, output: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pane-app-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("a.log");
+        std::fs::write(&log, format!("--- prompt ---\np\n--- output ---\n{output}")).unwrap();
+        log
+    }
+
+    fn running_agent(id: &str, item_id: &str, log: std::path::PathBuf) -> Agent {
+        let origin = Origin {
+            item_id: item_id.into(),
+            repo: "a".into(),
+            repo_full: "o/a".into(),
+            number: 1,
+            is_pr: true,
+            url: format!("https://github.com/o/a/pull/{}", &item_id[1..]),
+        };
+        Agent::new(id.into(), "claude".into(), "p".into(), origin, log, 100)
+    }
+
+    #[tokio::test]
+    async fn different_items_can_run_at_once_and_a_finished_one_can_rerun() {
+        let (mut app, _rx) = no_checkout_app();
+        app.start_agent("first".into());
+        press(&mut app, KeyCode::Char('j'));
+        app.start_agent("second".into());
         assert_eq!(app.running_count(), 2);
 
-        app.update(Msg::ClaudeDone(
-            "a2".into(),
-            Ok(claude::Outcome {
-                code: 0,
-                summary: None,
-                kept_worktree: None,
-            }),
-        ));
+        let first = app.agents[0].id.clone();
+        app.update(Msg::AgentDone(first, Ok(outcome(0))));
         assert_eq!(app.running_count(), 1);
         press(&mut app, KeyCode::Char('k'));
-        app.start_claude("third".into());
+        app.start_agent("third".into());
         assert_eq!(
-            app.runs["a2"].prompt, "third",
-            "a new run replaces the old result"
+            app.agents.len(),
+            3,
+            "a new run is added next to the old one"
         );
-        assert!(app.runs["a2"].summary.is_none());
+        assert_eq!(app.agents[2].prompt, "third");
+        assert_eq!(app.agents_for(&app.selected_item().unwrap()).len(), 2);
     }
 
     #[tokio::test]
     async fn completion_states_set_status_and_store_results() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(Config::default(), tx, Arc::new(Notify::new()));
-        let run = || ClaudeRun {
-            repo: "r".into(),
-            repo_full: "o/r".into(),
-            number: 1,
-            prompt: "p".into(),
-            started: Instant::now(),
-            finished: None,
-            state: RunState::Running,
-            log: "/tmp/x.log".into(),
-            kept_worktree: None,
-            summary: None,
-        };
-        app.runs.insert("x".into(), run());
-        app.runs.insert("y".into(), run());
-        app.update(Msg::ClaudeDone(
-            "x".into(),
-            Ok(claude::Outcome {
-                code: 0,
-                summary: Some("All checks fixed.\nDetails follow.".into()),
-                kept_worktree: None,
-            }),
+        app.agents.push(running_agent(
+            "x",
+            "a1",
+            log_with("x", "All checks fixed.\nDetails follow."),
         ));
+        app.agents
+            .push(running_agent("y", "a2", log_with("y", "partial")));
+        app.update(Msg::AgentDone("x".into(), Ok(outcome(0))));
         assert!(app.status.as_ref().is_some_and(|s| !s.error
             && s.text.contains("All checks fixed.")
             && !s.text.contains("Details")));
+        assert_eq!(app.agents[0].state, State::Done);
         assert_eq!(
-            app.runs["x"].summary.as_deref(),
+            app.agents[0].summary.as_deref(),
             Some("All checks fixed.\nDetails follow.")
         );
-        app.update(Msg::ClaudeDone(
+        app.update(Msg::AgentDone(
             "y".into(),
-            Ok(claude::Outcome {
+            Ok(runner::Outcome {
                 code: 2,
-                summary: None,
                 kept_worktree: Some("/tmp/wt".into()),
             }),
         ));
         assert!(app
             .status
             .as_ref()
-            .is_some_and(|s| s.error && s.text.contains("exited 2")));
+            .is_some_and(|s| s.error && s.text.contains("exited with code 2")));
+        assert_eq!(app.agents[1].state, State::Failed);
         assert_eq!(
-            app.runs["y"].kept_worktree.as_deref(),
+            app.agents[1].kept_worktree.as_deref(),
             Some(std::path::Path::new("/tmp/wt"))
         );
     }
 
+    fn agent_on(id: &str, item_id: &str, state: State, started: u64) -> Agent {
+        let mut a = running_agent(id, item_id, "/tmp/none.log".into());
+        a.state = state;
+        a.started_at = started;
+        a.report = Some(format!("report {id}"));
+        a.summary = Some(format!("summary {id}"));
+        a
+    }
+
+    /// a1 has an agent that needs input, a2 a running one, b3 a finished one.
+    fn app_with_agents() -> App {
+        let mut app = loaded_app();
+        app.agents_column = true;
+        app.agents
+            .push(agent_on("n1", "a1", State::NeedsInput, 100));
+        app.agents.push(agent_on("r2", "a2", State::Running, 200));
+        let mut done = agent_on("d3", "b3", State::Done, 300);
+        done.origin.url = "https://github.com/o/b/pull/3".into();
+        done.origin.repo = "b".into();
+        done.origin.repo_full = "o/b".into();
+        done.origin.number = 3;
+        app.agents.push(done);
+        app
+    }
+
     #[tokio::test]
-    async fn there_is_no_runs_list_key() {
+    async fn agents_are_grouped_by_urgency_and_dismissed_ones_are_hidden() {
+        let mut app = app_with_agents();
+        app.agents.push(agent_on("old", "a1", State::Done, 50));
+        app.agents[3].archived = true;
+        let groups = app.agent_groups();
+        let kinds: Vec<_> = groups.iter().map(|(g, _)| *g).collect();
+        assert_eq!(
+            kinds,
+            [
+                crate::agents::Group::NeedsInput,
+                crate::agents::Group::Ready,
+                crate::agents::Group::Running
+            ]
+        );
+        assert_eq!(app.agent_count(), 3);
+        assert_eq!(app.attention_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn moving_through_agents_moves_the_pr_pane_to_their_item() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('3'));
+        assert!(app.focus_agents);
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+        assert!(app.detail_open, "the item opens beside the agents");
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.agent_sel.as_deref(), Some("d3"));
+        assert_eq!(app.selected.as_deref(), Some("b3"));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected.as_deref(), Some("a2"));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"), "clamps at the end");
+        press(&mut app, KeyCode::Char('1'));
+        assert!(!app.focus_agents);
+    }
+
+    #[tokio::test]
+    async fn without_a_side_by_side_column_moving_does_not_open_details() {
+        let mut app = app_with_agents();
+        app.agents_column = false;
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected.as_deref(), Some("b3"));
+        assert!(!app.detail_open);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            !app.focus_agents && app.detail_open,
+            "enter goes to the item"
+        );
+    }
+
+    #[tokio::test]
+    async fn actions_in_the_agents_column_act_on_the_agents_pr() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(
+            matches!(app.mode, Mode::Confirm(Op::Merge(_))),
+            "merge applies to the followed PR"
+        );
+    }
+
+    #[tokio::test]
+    async fn g_jumps_between_an_item_and_its_agent() {
+        let mut app = app_with_agents();
+        app.select(Some("a2".into()));
+        press(&mut app, KeyCode::Char('g'));
+        assert!(app.focus_agents);
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"));
+        press(&mut app, KeyCode::Char('g'));
+        assert!(!app.focus_agents);
+        assert_eq!(app.selected.as_deref(), Some("a2"));
+        assert!(app.detail_open);
+
+        app.select(Some("b3".into()));
+        app.agents.retain(|a| a.origin.item_id != "b3");
+        press(&mut app, KeyCode::Char('g'));
+        assert!(!app.focus_agents);
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+    }
+
+    #[tokio::test]
+    async fn an_issue_run_that_opened_a_pr_is_found_from_both() {
+        let mut app = loaded_app();
+        let mut issue = item("a", 9, 1);
+        issue.id = "i9".into();
+        issue.kind = Kind::Issue;
+        issue.url = "https://github.com/o/a/issues/9".into();
+        app.issues.push(issue.clone());
+        let mut run = agent_on("iss", "i9", State::Done, 10);
+        run.origin.is_pr = false;
+        run.origin.url = issue.url.clone();
+        run.prs.push("https://github.com/o/a/pull/2".into());
+        app.agents.push(run);
+        let pr = app.prs.iter().find(|p| p.id == "a2").unwrap().clone();
+        assert_eq!(app.agents_for(&pr).len(), 1);
+        assert_eq!(app.agents_for(&issue).len(), 1);
+        app.agent_sel = Some("iss".into());
+        app.focus_agents = true;
+        app.follow_agent();
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("a2"),
+            "shows the PR it opened"
+        );
+        assert_eq!(
+            app.agent_groups()[0].0,
+            crate::agents::Group::Ready,
+            "a finished run with an open PR is ready for review"
+        );
+    }
+
+    #[tokio::test]
+    async fn p_cycles_through_agents_that_need_input() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.focus_agents);
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
+        app.agents.push(agent_on("n4", "b3", State::Failed, 400));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.agent_sel.as_deref(), Some("n4"));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"), "wraps");
+
+        let mut none = loaded_app();
+        press(&mut none, KeyCode::Char('p'));
+        assert!(!none.focus_agents);
+        assert!(none.status.is_some());
+    }
+
+    #[tokio::test]
+    async fn badges_mark_items_that_need_attention() {
+        let app = app_with_agents();
+        let badge = |id: &str| {
+            let i = app.item_by_id(id).unwrap().clone();
+            app.agent_badge(&i).map(|(g, _)| g)
+        };
+        assert_eq!(badge("a1"), Some("?"));
+        assert_eq!(badge("a2"), Some(app.spinner()));
+        assert_eq!(badge("b3"), None, "finished and clean: no badge");
+    }
+
+    #[tokio::test]
+    async fn s_answers_a_waiting_agent_with_a_new_run_for_the_same_item() {
+        let (mut app, _rx) = no_checkout_app();
+        let mut waiting = agent_on("w", "a2", State::NeedsInput, 5);
+        waiting.backend = "codex".into();
+        app.agents.push(waiting);
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(&app.mode, Mode::Answer(id) if id == "w"));
+        for c in "per key".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.agents.len(), 2);
+        assert!(app.agents[0].archived, "the answered run is replaced");
+        assert_eq!(app.agents[1].prompt, "↩ per key");
+        assert_eq!(app.agents[1].backend, "codex", "same backend");
+        assert_eq!(app.agents[1].origin.item_id, "a2");
+    }
+
+    #[tokio::test]
+    async fn s_does_nothing_unless_an_agent_is_waiting() {
+        let mut app = app_with_agents();
+        app.select(Some("a2".into()));
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+        app.select(Some("a1".into()));
+        press(&mut app, KeyCode::Char('s'));
+        assert!(
+            matches!(app.mode, Mode::Answer(_)),
+            "a1 has a waiting agent"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.agents.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn x_dismisses_a_finished_agent_and_confirms_before_stopping_a_running_one() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"));
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(&app.mode, Mode::StopAgent(id) if id == "r2"));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(!app.agents[1].stopped, "declined");
+
+        app.agent_sel = Some("d3".into());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.agents[2].archived);
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"), "selection moves on");
+        assert_eq!(app.agent_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn x_still_closes_the_pr_outside_the_agents_column() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.mode, Mode::Confirm(Op::Close)));
+    }
+
+    #[tokio::test]
+    async fn n_starts_a_prompt_prefilled_for_the_kind_of_item() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.mode, Mode::Agent));
+        assert_eq!(app.input, "", "a PR starts with an empty prompt");
+        press(&mut app, KeyCode::Esc);
+
+        let mut issue = item("a", 9, 9);
+        issue.id = "i9".into();
+        issue.kind = Kind::Issue;
+        app.issues.push(issue);
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.input, Config::default().issue_prompt);
+    }
+
+    #[tokio::test]
+    async fn tab_cycles_prs_issues_agents() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Tab);
+        assert!(app.tab == Tab::Issues && !app.focus_agents);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.focus_agents);
+        press(&mut app, KeyCode::Tab);
+        assert!(!app.focus_agents && app.tab == Tab::Prs);
+    }
+
+    #[tokio::test]
+    async fn runs_that_outlived_pane_are_reattached_or_finalized() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Config::default(), tx, Arc::new(Notify::new()));
+        let mut alive = running_agent("alive", "a1", log_with("alive", "still going"));
+        alive.pid = Some(std::process::id());
+        let dead_log = log_with("dead", "done it.\nresult: pushed");
+        let mut dead = running_agent("dead", "a2", dead_log);
+        dead.pid = Some(u32::MAX - 1);
+        let lost = running_agent("lost", "a3", log_with("lost", ""));
+        app.attach(vec![alive, dead, lost]);
+        assert!(app.agents[0].is_running(), "its process is still there");
+        assert_eq!(app.agents[1].state, State::Done);
+        assert_eq!(app.agents[1].report.as_deref(), Some("pushed"));
+        assert_eq!(app.agents[2].state, State::Failed, "no pid and no output");
+        assert!(rx.try_recv().is_err(), "nothing ended yet");
+    }
+
+    #[tokio::test]
+    async fn t_without_open_threads_does_nothing() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('t'));
         assert!(matches!(app.mode, Mode::Normal));
@@ -1727,7 +1987,7 @@ mod tests {
         press(&mut app, KeyCode::Char('J'));
         assert_eq!(app.selected.as_deref(), Some("a2"));
         press(&mut app, KeyCode::Char('R'));
-        assert!(matches!(app.mode, Mode::Claude));
+        assert!(matches!(app.mode, Mode::Agent));
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('M'));
         assert!(matches!(app.mode, Mode::Confirm(Op::Merge(_))));
@@ -1862,7 +2122,7 @@ mod tests {
     async fn t_opens_the_coderabbit_prompt_when_threads_are_open() {
         let mut app = rabbit_app(2);
         press(&mut app, KeyCode::Char('t'));
-        assert!(matches!(app.mode, Mode::Claude));
+        assert!(matches!(app.mode, Mode::Agent));
         assert_eq!(app.input, Config::default().coderabbit_prompt);
         assert!(app.input.contains("CodeRabbit"));
         press(&mut app, KeyCode::Esc);
@@ -1905,7 +2165,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coderabbit_runs_share_the_one_run_per_pr_slot() {
+    async fn coderabbit_runs_share_the_one_run_per_item_slot() {
         let (mut app, _rx) = no_checkout_app();
         app.prs[0].rabbit = Some(crate::gh::Rabbit {
             unresolved: 1,
@@ -1913,15 +2173,16 @@ mod tests {
             capped: false,
         });
         app.prs[1].rabbit = app.prs[0].rabbit;
-        app.start_claude("repair".into());
+        app.start_agent("repair".into());
         assert!(app.is_busy("a2"));
         press(&mut app, KeyCode::Char('t'));
         assert!(
-            matches!(app.mode, Mode::Claude),
+            matches!(app.mode, Mode::Agent),
             "the editor can open while busy"
         );
-        app.start_claude(Config::default().coderabbit_prompt);
-        assert_eq!(app.runs["a2"].prompt, "repair", "a second run is refused");
+        app.start_agent(Config::default().coderabbit_prompt);
+        assert_eq!(app.agents.len(), 1, "a second run is refused");
+        assert_eq!(app.agents[0].prompt, "repair");
         assert!(app.status.as_ref().is_some_and(|s| s.error));
     }
 
@@ -2321,31 +2582,8 @@ mod tests {
         assert!(app.prs.iter().any(|p| p.id == "a1" && p.gone.is_none()));
     }
 
-    fn running_claude() -> ClaudeRun {
-        ClaudeRun {
-            repo: "a".into(),
-            repo_full: "o/a".into(),
-            number: 1,
-            prompt: "p".into(),
-            started: Instant::now(),
-            finished: None,
-            state: RunState::Running,
-            log: "/tmp/x.log".into(),
-            kept_worktree: None,
-            summary: None,
-        }
-    }
-
-    fn outcome(code: i32) -> claude::Outcome {
-        claude::Outcome {
-            code,
-            summary: Some("pushed a fix".into()),
-            kept_worktree: None,
-        }
-    }
-
     #[tokio::test]
-    async fn a_finished_claude_run_marks_that_prs_details_stale_even_when_not_selected() {
+    async fn a_finished_agent_marks_that_items_details_stale_even_when_not_selected() {
         for code in [0, 2] {
             let mut app = app_with_cached_detail();
             let selected = app.selected.clone().unwrap();
@@ -2353,10 +2591,11 @@ mod tests {
             app.details.insert(other.clone(), detail_for());
             app.diffs
                 .insert(other.clone(), (Instant::now(), String::new()));
-            app.runs.insert(other.clone(), running_claude());
+            app.agents
+                .push(running_agent("r1", &other, "/tmp/none.log".into()));
             assert_ne!(selected, other);
 
-            app.update(Msg::ClaudeDone(other.clone(), Ok(outcome(code))));
+            app.update(Msg::AgentDone("r1".into(), Ok(outcome(code))));
             assert!(
                 app.details[&other].fetched.elapsed() > DETAIL_STALE,
                 "exit {code}: checks must be refetched, not shown from before the push"
@@ -2370,11 +2609,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claude_run_that_could_not_start_changes_nothing() {
+    async fn an_agent_that_could_not_start_changes_nothing() {
         let mut app = app_with_cached_detail();
         let id = app.selected.clone().unwrap();
-        app.runs.insert(id.clone(), running_claude());
-        app.update(Msg::ClaudeDone(id.clone(), Err("no local clone".into())));
+        app.agents
+            .push(running_agent("r1", &id, "/tmp/none.log".into()));
+        app.update(Msg::AgentDone("r1".into(), Err("no local clone".into())));
         assert!(app.details[&id].fetched.elapsed() <= DETAIL_STALE);
     }
 

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod agents;
 mod app;
-mod claude;
 mod cli;
 mod config;
 mod demo;
@@ -9,6 +9,7 @@ mod detail;
 mod diff;
 mod gh;
 mod markdown;
+mod runner;
 mod stack;
 mod ui;
 
@@ -119,6 +120,8 @@ async fn main() -> Result<()> {
     let mut app = App::new(cfg, tx, refresh);
     if demo {
         app.load_demo();
+    } else {
+        app.load_agents();
     }
     let mut terminal = ratatui::init();
     let panic_hook = std::panic::take_hook();

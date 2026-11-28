@@ -1,0 +1,470 @@
+//! The agent model: one record per run, saved as JSON so runs survive a restart of pane.
+
+use crate::gh::{Item, Kind};
+use crate::runner::{self, Report};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Running,
+    NeedsInput,
+    Done,
+    Failed,
+}
+
+/// The PR or issue a run was started from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub item_id: String,
+    pub repo: String,
+    pub repo_full: String,
+    pub number: u64,
+    pub is_pr: bool,
+    pub url: String,
+}
+
+impl Origin {
+    pub fn of(item: &Item) -> Self {
+        Self {
+            item_id: item.id.clone(),
+            repo: item.repo.clone(),
+            repo_full: item.repo_full.clone(),
+            number: item.number,
+            is_pr: item.kind == Kind::Pr,
+            url: item.url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: String,
+    pub backend: String,
+    pub prompt: String,
+    pub origin: Origin,
+    pub state: State,
+    /// Unix seconds.
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub error: Option<String>,
+    /// The agent's closing `result:` / `needs input:` / `failed:` text.
+    pub report: Option<String>,
+    /// The agent's whole final message.
+    pub summary: Option<String>,
+    pub log: PathBuf,
+    pub pid: Option<u32>,
+    pub kept_worktree: Option<PathBuf>,
+    /// URLs of pull requests the agent mentioned.
+    pub prs: Vec<String>,
+    /// Hidden from the agents column.
+    pub archived: bool,
+    /// The user asked for it to stop.
+    #[serde(default)]
+    pub stopped: bool,
+}
+
+/// Where an agent sits in the inbox, most urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    NeedsInput,
+    Ready,
+    Running,
+    Done,
+}
+
+impl Group {
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::NeedsInput => "Needs input",
+            Group::Ready => "Ready for review",
+            Group::Running => "Running",
+            Group::Done => "Done",
+        }
+    }
+}
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// An id unique across runs and across panes running at once.
+pub fn new_id() -> String {
+    format!(
+        "{}-{}-{}",
+        now_secs(),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+impl Agent {
+    pub fn new(
+        id: String,
+        backend: String,
+        prompt: String,
+        origin: Origin,
+        log: PathBuf,
+        started_at: u64,
+    ) -> Self {
+        Self {
+            id,
+            backend,
+            prompt,
+            origin,
+            state: State::Running,
+            started_at,
+            finished_at: None,
+            error: None,
+            report: None,
+            summary: None,
+            log,
+            pid: None,
+            kept_worktree: None,
+            prs: vec![],
+            archived: false,
+            stopped: false,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state == State::Running
+    }
+
+    /// Seconds since the run ended, or since it started while it is still going.
+    pub fn age_secs(&self, now: u64) -> u64 {
+        now.saturating_sub(self.finished_at.unwrap_or(self.started_at))
+    }
+
+    /// One line for a list row: what the agent said, or what went wrong, or what it was asked.
+    pub fn headline(&self) -> String {
+        let first_line = || {
+            self.summary
+                .as_deref()
+                .and_then(|t| t.lines().find(|l| !l.trim().is_empty()))
+                .map(str::to_string)
+        };
+        let text = match self.state {
+            State::Running => self.prompt.clone(),
+            State::Failed => self
+                .error
+                .clone()
+                .or_else(|| self.report.clone())
+                .or_else(first_line)
+                .unwrap_or_else(|| self.prompt.clone()),
+            _ => self
+                .report
+                .clone()
+                .or_else(first_line)
+                .unwrap_or_else(|| self.prompt.clone()),
+        };
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Records how the run ended, reading the log for the agent's reply and any PR links.
+    /// `code` is `None` when the exit status is unknown (a run that outlived pane).
+    pub fn finish(&mut self, code: Option<i32>, kept_worktree: Option<PathBuf>, now: u64) {
+        let log = std::fs::read_to_string(&self.log).ok();
+        self.summary = log.as_deref().and_then(runner::extract_summary);
+        if let Some(out) = log
+            .as_deref()
+            .and_then(|t| t.split("--- output ---\n").nth(1))
+        {
+            for url in runner::pr_links(out) {
+                if !self.prs.contains(&url) {
+                    self.prs.push(url);
+                }
+            }
+        }
+        let report = self.summary.as_deref().and_then(runner::parse_report);
+        self.report = report.as_ref().map(|(_, t)| t.clone());
+        self.error = None;
+        self.state = match (code, report.map(|(k, _)| k)) {
+            _ if self.stopped => {
+                self.error = Some("stopped".into());
+                State::Failed
+            }
+            (Some(c), _) if c != 0 => {
+                self.error = Some(format!("exited with code {c}"));
+                State::Failed
+            }
+            (_, Some(Report::NeedsInput)) => State::NeedsInput,
+            (_, Some(Report::Failed)) => {
+                self.error = self.report.clone();
+                State::Failed
+            }
+            (_, Some(Report::Result)) => State::Done,
+            (Some(_), None) => State::Done,
+            (None, None) if self.summary.is_some() => State::Done,
+            (None, None) => {
+                self.error = Some("stopped without a report".into());
+                State::Failed
+            }
+        };
+        self.pid = None;
+        self.kept_worktree = kept_worktree;
+        self.finished_at = Some(now);
+    }
+
+    /// Marks a run that could not start.
+    pub fn fail(&mut self, error: String, now: u64) {
+        self.state = State::Failed;
+        self.error = Some(error);
+        self.pid = None;
+        self.finished_at = Some(now);
+    }
+
+    /// Whether `url` is the origin or one of the PRs this agent mentioned.
+    pub fn touches(&self, item_id: &str, url: &str) -> bool {
+        self.origin.item_id == item_id || self.prs.iter().any(|p| p == url)
+    }
+
+    pub fn group(&self, pr_is_open: impl Fn(&str) -> bool) -> Group {
+        match self.state {
+            State::NeedsInput | State::Failed => Group::NeedsInput,
+            State::Running => Group::Running,
+            State::Done => {
+                let linked_open = self.prs.iter().any(|u| pr_is_open(u))
+                    || (self.origin.is_pr && pr_is_open(&self.origin.url));
+                if linked_open {
+                    Group::Ready
+                } else {
+                    Group::Done
+                }
+            }
+        }
+    }
+}
+
+fn file_for(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.json"))
+}
+
+pub fn save_in(dir: &Path, agent: &Agent) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!("{}.json.tmp", agent.id));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(agent)?)?;
+    std::fs::rename(&tmp, file_for(dir, &agent.id))
+}
+
+pub fn save(agent: &Agent) -> std::io::Result<()> {
+    save_in(&runner::agents_dir(), agent)
+}
+
+/// Every saved agent, oldest first. Unreadable files are skipped.
+pub fn load_from(dir: &Path) -> Vec<Agent> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut out: Vec<Agent> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect();
+    out.sort_by_key(|a| a.started_at);
+    out
+}
+
+pub fn load_all() -> Vec<Agent> {
+    load_from(&runner::agents_dir())
+}
+
+/// Whether a process with this id exists.
+pub fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Asks the agent's process group to stop. The group id equals the pid because the runner starts
+/// each backend as its own group leader.
+pub fn stop(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", "--", &format!("-{pid}")])
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin() -> Origin {
+        Origin {
+            item_id: "PR_1".into(),
+            repo: "r".into(),
+            repo_full: "o/r".into(),
+            number: 7,
+            is_pr: true,
+            url: "https://github.com/o/r/pull/7".into(),
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pane-agents-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn finished_with(output: &str, code: Option<i32>) -> Agent {
+        let dir = scratch(&format!("fin{}", COUNTER.fetch_add(1, Ordering::Relaxed)));
+        let log = dir.join("a.log");
+        std::fs::write(
+            &log,
+            format!(
+                "$ x\n\n--- prompt ---\nhttps://github.com/o/r/pull/1\n--- output ---\n{output}"
+            ),
+        )
+        .unwrap();
+        let mut a = Agent::new(
+            "a".into(),
+            "claude".into(),
+            "do it".into(),
+            origin(),
+            log,
+            10,
+        );
+        a.finish(code, None, 20);
+        a
+    }
+
+    #[test]
+    fn a_result_line_means_done() {
+        let a = finished_with("Fixed it.\n\nresult: rebased and pushed", Some(0));
+        assert_eq!(a.state, State::Done);
+        assert_eq!(a.report.as_deref(), Some("rebased and pushed"));
+        assert_eq!(a.finished_at, Some(20));
+    }
+
+    #[test]
+    fn a_needs_input_line_blocks_even_on_exit_zero() {
+        let a = finished_with("I found two.\n\nneeds input: which one?", Some(0));
+        assert_eq!(a.state, State::NeedsInput);
+        assert_eq!(a.report.as_deref(), Some("which one?"));
+    }
+
+    #[test]
+    fn a_failed_line_or_a_bad_exit_code_means_failed() {
+        let a = finished_with("failed: no write access", Some(0));
+        assert_eq!(a.state, State::Failed);
+        assert_eq!(a.error.as_deref(), Some("no write access"));
+        let b = finished_with("result: ok", Some(2));
+        assert_eq!(b.state, State::Failed);
+        assert_eq!(b.error.as_deref(), Some("exited with code 2"));
+    }
+
+    #[test]
+    fn no_closing_line_is_done_on_a_clean_exit() {
+        assert_eq!(finished_with("All good.", Some(0)).state, State::Done);
+    }
+
+    #[test]
+    fn a_run_that_outlived_pane_without_output_is_failed() {
+        let a = finished_with("", None);
+        assert_eq!(a.state, State::Failed);
+        assert!(a.error.unwrap().contains("without a report"));
+        assert_eq!(finished_with("done.\nresult: ok", None).state, State::Done);
+    }
+
+    #[test]
+    fn pr_links_come_from_the_output_and_not_the_prompt() {
+        let a = finished_with(
+            "Opened https://github.com/o/r/pull/99.\nresult: ok",
+            Some(0),
+        );
+        assert_eq!(a.prs, ["https://github.com/o/r/pull/99"]);
+    }
+
+    #[test]
+    fn groups_follow_urgency() {
+        let open = |u: &str| u.ends_with("/7");
+        let mut a = finished_with("result: ok", Some(0));
+        assert_eq!(a.group(open), Group::Ready);
+        a.origin.url = "https://github.com/o/r/pull/8".into();
+        a.prs.clear();
+        assert_eq!(a.group(open), Group::Done);
+        a.state = State::Failed;
+        assert_eq!(a.group(open), Group::NeedsInput);
+        a.state = State::Running;
+        assert_eq!(a.group(open), Group::Running);
+        assert!(Group::NeedsInput < Group::Ready && Group::Ready < Group::Running);
+    }
+
+    #[test]
+    fn headline_prefers_the_report_then_the_prompt() {
+        let mut a = Agent::new(
+            "a".into(),
+            "c".into(),
+            "do\nit  now".into(),
+            origin(),
+            "x".into(),
+            1,
+        );
+        assert_eq!(a.headline(), "do it now");
+        a.report = Some("all done".into());
+        a.state = State::Done;
+        assert_eq!(a.headline(), "all done");
+        a.report = None;
+        a.summary = Some("\nFirst line.\nSecond.".into());
+        assert_eq!(a.headline(), "First line.");
+    }
+
+    #[test]
+    fn agents_round_trip_through_disk() {
+        let dir = scratch("disk");
+        let mut a = Agent::new(
+            "a1".into(),
+            "pi".into(),
+            "p".into(),
+            origin(),
+            "l".into(),
+            5,
+        );
+        a.prs.push("https://github.com/o/r/pull/3".into());
+        save_in(&dir, &a).unwrap();
+        std::fs::write(dir.join("junk.json"), "not json").unwrap();
+        let loaded = load_from(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "a1");
+        assert_eq!(loaded[0].backend, "pi");
+        assert_eq!(loaded[0].prs, a.prs);
+        assert!(loaded[0].is_running());
+    }
+
+    #[test]
+    fn touches_matches_the_origin_or_a_linked_pr() {
+        let mut a = Agent::new("a".into(), "c".into(), "p".into(), origin(), "l".into(), 1);
+        assert!(a.touches("PR_1", "x"));
+        assert!(!a.touches("PR_2", "https://github.com/o/r/pull/9"));
+        a.prs.push("https://github.com/o/r/pull/9".into());
+        assert!(a.touches("PR_2", "https://github.com/o/r/pull/9"));
+    }
+
+    #[test]
+    fn a_stopped_run_is_failed_whatever_it_printed() {
+        let dir = scratch("stopped");
+        let log = dir.join("a.log");
+        std::fs::write(&log, "--- output ---\nresult: ok").unwrap();
+        let mut a = Agent::new("a".into(), "c".into(), "p".into(), origin(), log, 1);
+        a.stopped = true;
+        a.finish(Some(-1), None, 9);
+        assert_eq!(a.state, State::Failed);
+        assert_eq!(a.error.as_deref(), Some("stopped"));
+    }
+
+    #[test]
+    fn pid_checks() {
+        assert!(pid_alive(std::process::id()));
+        assert!(!pid_alive(u32::MAX - 1));
+    }
+}

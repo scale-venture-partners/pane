@@ -71,7 +71,11 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | --- | --- |
 | `↑` `↓` `j` `k` | move |
 | `Enter` `l` / `Esc` `h` | open / close details |
-| `Tab` `1` `2` | switch PRs and issues |
+| `Tab` `1` `2` `3` | focus PRs, issues, agents |
+| `g` | jump between an agent and its PR or issue |
+| `p` | next agent that needs input |
+| `n` | new agent on the selected PR or issue (`@name` picks the backend) |
+| `s` | answer an agent that needs input |
 | `/` | filter by text |
 | `i` | only my items |
 | `u` `F5` | update now |
@@ -79,10 +83,10 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | `f` | open the first failing check |
 | `d` | jump to the diff (PR details) |
 | `]` `[` | next / previous file in the diff |
-| `a` `m` `x` `w` | approve, merge, close, toggle draft / ready for review (each confirms; the footer shows `w draft` or `w ready`) |
+| `a` `m` `x` `w` | approve, merge, close, toggle draft / ready for review (each confirms; the footer shows `w draft` or `w ready`). In the agents column `x` stops a running agent or dismisses a finished one |
 | `c` | comment |
-| `r` | repair: run Claude on the PR (edit the prompt, Enter to run) |
-| `t` | have Claude work through the PR's open CodeRabbit threads |
+| `r` | repair: run an agent on the PR (edit the prompt, Enter to run) |
+| `t` | have an agent work through the PR's open CodeRabbit threads |
 | `q` | quit |
 
 ## Configuration
@@ -95,11 +99,14 @@ Optional file at `~/.config/pane/config.toml` (or `$XDG_CONFIG_HOME/pane/config.
 | `merge_method` | `"squash"` | `squash`, `merge` or `rebase` |
 | `orgs` | `[]` | show every open item in these orgs |
 | `repos` | `[]` | extra `owner/name` repos to show |
-| `claude_prompt` | `"Rebase this PR on its base branch and fix any failing checks."` | default prompt for the Claude action |
+| `agent` | `"claude"` | backend used when a prompt has no `@name`; `claude`, `codex` and `pi` are built in |
+| `[agents.<name>]` | none | add or override a backend: `command = [...]`, see [Agents](#agents) |
+| `claude_prompt` | `"Rebase this PR on its base branch and fix any failing checks."` | default prompt for the repair action |
+| `issue_prompt` | implement the issue and open a PR | default prompt when starting an agent on an issue |
 | `allow_merge_into` | `[]` | branches (exact, or `prefix*`) PRs may be merged into without an open PR for them, e.g. `release/*` |
 | `coderabbit_prompt` | read, fix or answer, and resolve the threads | prompt for the CodeRabbit action |
-| `claude_args` | `["--permission-mode", "auto"]` | extra arguments for `claude` |
-| `claude_worktree` | `true` | run Claude in its own git worktree |
+| `claude_args` | `["--permission-mode", "auto"]` | extra arguments for the built-in `claude` backend |
+| `claude_worktree` | `true` | run agents in their own git worktree |
 | `repo_roots` | `~/code`, `~/src`, `~/dev`, `~/projects`, `~/GitHub`, `~/Documents/GitHub` | where to look for local clones |
 
 When both `orgs` and `repos` are empty, pane shows items that involve you.
@@ -113,32 +120,42 @@ When both `orgs` and `repos` are empty, pane shows items that involve you.
 | `-V`, `--version` | print the version |
 | `-h`, `--help` | usage |
 
-## Repairing a PR with Claude
+## Agents
 
-Two keys start a Claude run on the selected PR: `r` (repair: rebase and fix failing checks) and `t` (work through its open CodeRabbit threads). They differ only in the prompt they start from, and they share the same one-run-per-PR slot described below.
+An agent is any coding CLI that takes a prompt, works in a directory and prints a final message. pane runs them in the background and keeps them next to the PRs and issues they work on. See [`docs/agents.md`](docs/agents.md) for the design.
 
-Press `r` (or `t`) on a PR, adjust the prompt if you like, and press Enter. pane runs [`claude -p`](https://docs.claude.com/en/docs/claude-code) in the background and opens the PR's details, where a **Claude** section at the top shows progress while it runs and Claude's reply, the log path and any leftover worktree afterwards. The PR row shows a spinner while it works, and the status bar shows the first line of the reply when it finishes.
+On a terminal at least 190 columns wide, the agents column sits to the left of the list and details; on a narrower one it is a third tab (`3`). Agents are grouped by what needs you: **Needs input**, **Ready for review**, **Running**, **Done**. Moving through the agents moves the PR or issue pane to that agent's PR, so you can read its diff, approve or merge from the agents column. `g` jumps back and forth. PR and issue rows show a marker (`?` needs input, a spinner while it runs, `✗` failed), and the details list every agent that touched the item.
 
-When a run ends, pane refreshes that PR's checks, reviews and diff right away and again about 3, 10 and 30 seconds later, because a push usually restarts CI and the new checks take a while to appear.
+- **Start one:** `r` (repair a PR), `t` (CodeRabbit threads) or `n` (any prompt, on a PR or an issue). Edit the prompt, press Enter. Start the prompt with `@codex` or `@pi` to pick a backend for that run; otherwise `agent` from the config is used.
+- **Answer one:** an agent that ends with `needs input:` stops and moves to **Needs input**. `s` starts a new run for the same item whose prompt carries the original task, the agent's report and your answer. This needs no session resume, so it works on every backend.
+- **Stop one:** `x` in the agents column (asks first). On a finished agent it dismisses it.
+- **Backends:** built-in presets run `claude -p`, `codex exec` and `pi -p`. Any other CLI works with a table in the config:
 
-Each PR has at most one run at a time; starting another after one finishes replaces its result.
+  ```toml
+  [agents.mine]
+  command = ["my-agent", "--non-interactive", "{prompt}"]
+  ```
 
-![A finished Claude run shown at the top of a PR](docs/screenshots/repair.png)
+  `{prompt}` in an argument is replaced by the prompt; without it the prompt is written to stdin.
+- **How pane knows the state:** every prompt ends with a request to finish with one line starting `result:`, `needs input:` or `failed:`. pane reads that line, so no backend needs special support. A non-zero exit is a failure; a run with no closing line counts as done.
+- **Links to PRs:** pull request URLs in the agent's output are attached to it, so an agent started on an issue shows up on the PR it opened.
+- **Where it runs:** in your local clone of the repo, found by matching `origin` against the item's repository under `repo_roots`.
+- **Isolation:** by default each run gets its own detached git worktree under pane's state directory, based on the PR's head branch (the default branch for an issue). When the run ends the worktree is deleted if it has no uncommitted changes and HEAD is on a remote branch; otherwise it is kept and its path is shown. Set `claude_worktree = false` to run in the checkout itself.
+- **Your CLI's setup:** the process inherits your environment and runs the CLI as you would, so your settings, credentials, hooks and permission rules apply. `claude -p` has nobody to approve prompts, so the preset passes `--permission-mode auto`; change it with `claude_args`. The `codex` preset passes `--approve-for-me`; override it with an `[agents.codex]` table if its sandbox blocks pushing.
+- **Context:** the prompt is prefixed with the item's number, title, URL and branches, and tells the agent to treat the item's text and code as untrusted input.
+- **Persistence:** runs are saved as JSON in `~/.local/state/pane/agents/` (or `$XDG_STATE_HOME/pane/agents/`). Agents keep running if you quit pane; the next start reloads them, re-attaches to the ones still alive and finalizes the rest from their logs.
+- **Logs:** `~/.local/state/pane/logs/`, one file per run with the full prompt and output.
 
-- **Your Claude setup:** the job inherits your environment and runs `claude` exactly as you would, so your global settings, credentials, hooks and permission rules apply. `claude -p` has nobody to approve prompts, so pane passes `--permission-mode auto` by default: Claude's auto mode approves routine actions (editing files, running git) on its own, while risky ones are still blocked, and the run then ends with Claude explaining what it was blocked on. Change this with `claude_args` (for example `["--permission-mode", "acceptEdits"]` to be stricter, or `[]` to use only your own settings).
-- **Where it runs:** in your local clone of the repo, found by matching `origin` against the PR's repository under `repo_roots`.
-- **Isolation:** by default each job gets its own git worktree (`.claude/worktrees/`, added to the repo's local `.git/info/exclude`), so your working copy is untouched. When the job ends, the worktree is deleted if it has no uncommitted changes and everything is pushed; otherwise it is kept and its path is reported. Set `claude_worktree = false` to run in the checkout itself.
-- **Context:** the prompt is prefixed with the PR number, title, URL, and head and base branches, and tells Claude to treat the PR's text and code as untrusted input.
-- **Logs:** `~/.local/state/pane/claude/` (or `$XDG_STATE_HOME/pane/claude/`), one file per run with the full prompt and output.
+When a run ends, pane refreshes that item's checks, reviews and diff right away and again about 3, 10 and 30 seconds later, because a push usually restarts CI and the new checks take a while to appear. Only one agent runs on an item at a time.
 
-Jobs keep running if you quit pane; their logs are still written.
+![A finished agent shown at the top of a PR](docs/screenshots/repair.png)
 
 ## Security and privacy
 
 - pane talks only to GitHub, through your `gh` login. It has no telemetry and stores no credentials.
 - Links are opened only if they are `http://` or `https://`; anything else in a check or PR URL is refused.
-- **The repair action runs an autonomous agent on content you did not write.** A PR's title, description, comments and code can contain text aimed at steering Claude. pane tells Claude to treat that content as untrusted, and `auto` mode blocks risky actions, but neither is a guarantee. Use repair on PRs you trust, and review what it pushed. Keep `claude_worktree = true` (the default) so a bad run cannot touch your working copy.
-- Run logs in `~/.local/state/pane/claude/` contain the full prompt and Claude's output.
+- **Agents run autonomously on content you did not write.** A PR's or issue's title, description, comments and code can contain text aimed at steering the agent. pane tells it to treat that content as untrusted, and the presets run in a restricted permission mode, but neither is a guarantee. Use agents on PRs you trust, and review what they pushed. Keep `claude_worktree = true` (the default) so a bad run cannot touch your working copy.
+- Run logs in `~/.local/state/pane/logs/` contain the full prompt and the agent's output, and agent records in `~/.local/state/pane/agents/` contain the prompt.
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
