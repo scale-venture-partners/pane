@@ -49,6 +49,14 @@ impl Origin {
     }
 }
 
+/// One message of a session's conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    /// `user` or `assistant`.
+    pub role: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
@@ -82,6 +90,9 @@ pub struct Agent {
     pub branch: Option<String>,
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// The end of an imported session's conversation, oldest first.
+    #[serde(default)]
+    pub thread: Vec<Turn>,
 }
 
 /// Where an agent sits in the inbox, most urgent first.
@@ -151,6 +162,7 @@ impl Agent {
             external: false,
             branch: None,
             cwd: None,
+            thread: vec![],
         }
     }
 
@@ -158,9 +170,15 @@ impl Agent {
         self.state == State::Running
     }
 
-    /// Seconds since the run ended, or since it started while it is still going.
+    /// When the agent last did anything: when it ended, else when it started. For an imported
+    /// session this is the last write to its transcript.
+    pub fn activity(&self) -> u64 {
+        self.finished_at.unwrap_or(self.started_at)
+    }
+
+    /// Seconds since `activity`.
     pub fn age_secs(&self, now: u64) -> u64 {
-        now.saturating_sub(self.finished_at.unwrap_or(self.started_at))
+        now.saturating_sub(self.activity())
     }
 
     /// One line for a list row: what the agent said, or what went wrong, or what it was asked.

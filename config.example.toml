@@ -22,6 +22,7 @@ claude_prompt = "Rebase this PR on its base branch and fix any failing checks."
 
 # Show sessions started outside pane (Claude Code, Codex, pi), and how many days of finished ones.
 # import_sessions = true
+# Sessions with no activity for this many days are hidden, whatever their state.
 # import_days = 7
 
 # Default prompt when pressing n on an issue.
@@ -44,6 +45,11 @@ claude_worktree = true
 
 # Directories searched for local clones of the repos you act on.
 repo_roots = ["~/code", "~/src"]
+
+# Show runs from another tool: a command that prints a JSON list (see docs/agents.md).
+# [sources.runs]
+# command = ["my-cli", "runs", "--json"]
+# backend = "mine"
 
 # Add or override an agent backend. Keep these tables last: a table swallows the keys after it.
 # The command takes the prompt on stdin, or in any argument that contains {prompt}, and works in

@@ -63,9 +63,31 @@ Every installed CLI's own sessions are shown next to pane's runs, refreshed ever
   internal reviewer sessions are skipped.
 - pi: session files under `$PI_CODING_AGENT_DIR/sessions` (default `~/.pi/agent/sessions`).
 
+Age and staleness go by **last activity** (the last write to the session's transcript), not by
+when the session started, and a session with no activity for `import_days` days is not shown at
+all, whatever its state. Selecting one shows the end of its conversation. For Claude Code that is
+read from the transcript under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR`).
+
 Sessions whose directory is one of pane's own worktrees are skipped, since pane already has a
 record of those. A session is attached to a PR when its directory is a checkout of the PR's
 repository on the PR's head branch. These are read-only: pane cannot answer or stop them.
+
+## Custom session sources
+
+Any command that prints a JSON array can feed the agents column, so other tools can show their
+runs without pane knowing about them:
+
+```toml
+[sources.runs]
+command = ["my-cli", "runs", "--json"]
+backend = "mine"       # shown on the rows; defaults to the table name
+```
+
+Each element is an object with `id`, `name`, `state` (`working`, `blocked`, `done`, `stopped` or
+`failed`) and `startedAt` (milliseconds since the epoch), and optionally `updatedAt` (ms), `cwd`,
+`repo` (`owner/name`), `branch`, `summary`, and `thread` (a list of `{"role": "user" | "assistant",
+"text": ...}`). `repo` and `branch` attach a run to the PR whose head branch it is working on.
+The command runs every 45 seconds with no shell; a non-zero exit is shown in the status bar.
 
 ## Keys
 

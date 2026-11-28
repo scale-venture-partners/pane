@@ -194,7 +194,9 @@ fn ago_text(a: &Agent, now: u64) -> String {
 pub fn agent_section(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Line<'static>> {
     let (glyph, color) = state_mark(a, spinner);
     let status = match a.state {
+        State::Running if a.external => format!("{glyph} active"),
         State::Running => format!("{glyph} running {}", short_duration(a.age_secs(now))),
+        State::NeedsInput if a.external => format!("{glyph} waiting for you"),
         State::NeedsInput => format!("{glyph} needs input · press s to answer"),
         State::Done if a.kept_worktree.is_some() => {
             format!("{glyph} done, work left in a worktree")
@@ -206,20 +208,22 @@ pub fn agent_section(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Li
     if a.finished_at.is_some() {
         extra.push(Span::styled(format!("  {}", ago_text(a, now)), DIM));
     }
-    if a.external {
-        extra.push(Span::styled("  started outside pane", DIM));
-    }
     let mut lines = vec![section(&format!("Agent · {}", a.backend), extra, width)];
     lines.push(Line::from(vec![
         Span::styled("› ", Color::Magenta),
         Span::styled(a.prompt.clone(), Style::new().fg(DIM).italic()),
     ]));
+    if a.external {
+        lines.push(Line::styled("started outside pane", DIM));
+    }
     if a.state == State::Failed {
         if let Some(e) = &a.error {
             lines.push(Line::styled(e.clone(), Color::Red));
         }
     }
-    if !a.is_running() {
+    if a.external && !a.thread.is_empty() {
+        lines.extend(thread_lines(a, width));
+    } else if !a.is_running() {
         lines.push(Line::raw(""));
         match &a.summary {
             Some(text) => {
@@ -255,6 +259,27 @@ pub fn agent_section(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Li
             format!("worktree kept: {}", p.display()),
             Color::Yellow,
         ));
+    }
+    lines
+}
+
+/// The end of an imported session's conversation: who said what, most recent last.
+fn thread_lines(a: &Agent, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    for turn in &a.thread {
+        let (who, color, cap) = if turn.role == "user" {
+            ("you".to_string(), Color::Cyan, 8)
+        } else {
+            (a.backend.clone(), Color::Magenta, REPLY_LINES)
+        };
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(who, Style::new().bold().fg(color)));
+        let md = markdown::render(&turn.text, width);
+        let cut = md.len() > cap;
+        lines.extend(md.into_iter().take(cap));
+        if cut {
+            lines.push(Line::styled("…", DIM));
+        }
     }
     lines
 }

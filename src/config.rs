@@ -12,6 +12,16 @@ pub struct AgentCmd {
     pub command: Vec<String>,
 }
 
+/// A command that prints a JSON list of sessions to show beside pane's own agents; see
+/// `docs/agents.md` for the format.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceCmd {
+    pub command: Vec<String>,
+    /// Name shown on its rows and used for the two-letter tag; defaults to the source's name.
+    pub backend: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -40,6 +50,8 @@ pub struct Config {
     pub agents: BTreeMap<String, AgentCmd>,
     /// Default prompt when starting an agent on an issue.
     pub issue_prompt: String,
+    /// Extra session sources by name, read the same way as the built-in ones.
+    pub sources: BTreeMap<String, SourceCmd>,
     /// Show sessions started outside pane, from Claude Code, Codex and pi.
     pub import_sessions: bool,
     /// Finished sessions older than this many days are not shown.
@@ -64,6 +76,7 @@ impl Default for Config {
             agents: BTreeMap::new(),
             issue_prompt: "Implement this issue on a new branch and open a pull request for it."
                 .into(),
+            sources: BTreeMap::new(),
             import_sessions: true,
             import_days: 7,
             repo_roots: [
@@ -149,6 +162,9 @@ impl Config {
         }
         if let Some((name, _)) = self.agents.iter().find(|(_, c)| c.command.is_empty()) {
             bail!("agents.{name}.command must not be empty");
+        }
+        if let Some((name, _)) = self.sources.iter().find(|(_, s)| s.command.is_empty()) {
+            bail!("sources.{name}.command must not be empty");
         }
         if self.import_days == 0 {
             bail!("import_days must be at least 1");
@@ -313,5 +329,17 @@ mod tests {
     fn an_empty_backend_command_is_rejected() {
         let c: Config = toml::from_str("[agents.x]\ncommand = []").unwrap();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn sources_are_parsed_and_must_have_a_command() {
+        let c: Config = toml::from_str(
+            "[sources.runs]\ncommand = [\"my-cli\", \"runs\", \"--json\"]\nbackend = \"mine\"",
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.sources["runs"].backend.as_deref(), Some("mine"));
+        let bad: Config = toml::from_str("[sources.x]\ncommand = []").unwrap();
+        assert!(bad.validate().is_err());
     }
 }

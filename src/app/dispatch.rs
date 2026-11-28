@@ -137,8 +137,8 @@ impl App {
         all.sort_by(|(ga, ia), (gb, ib)| {
             ga.cmp(gb).then_with(|| {
                 self.agents[*ib]
-                    .started_at
-                    .cmp(&self.agents[*ia].started_at)
+                    .activity()
+                    .cmp(&self.agents[*ia].activity())
             })
         });
         let mut out: Vec<(Group, Vec<usize>)> = vec![];
@@ -214,6 +214,10 @@ impl App {
             .and_then(|a| self.agent_item(a))
             .cloned()
         else {
+            if self.selected_agent().is_some() {
+                self.card = true;
+                self.detail_scroll = 0;
+            }
             return;
         };
         self.tab = match item.kind {

@@ -269,11 +269,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         };
         draw_agents(f, app, left);
         draw_list(f, app, mid);
-        let orphan = app.pane == Pane::Agents
-            && app
-                .selected_agent()
-                .is_some_and(|a| app.agent_item(a).is_none());
-        if orphan {
+        if app.card && app.selected_agent().is_some() {
             draw_agent_card(f, app, right);
         } else {
             draw_detail(f, app, right);
@@ -546,32 +542,37 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_agent_card(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(if app.pane == Pane::Agents {
-            Color::Yellow
-        } else {
+        .border_style(if app.pane == Pane::List {
             DIM
+        } else {
+            Color::Yellow
         })
         .title(Line::styled(" Agent ", Style::new().bold()));
     let inner = block.inner(area);
+    app.detail_area = area;
     f.render_widget(block, area);
     let Some(a) = app.selected_agent() else {
         return;
     };
-    let mut lines = vec![Line::styled(
+    let note = if a.origin.number > 0 {
         format!(
             "{}#{} is not in the list (closed, or hidden by a filter)",
             a.origin.repo, a.origin.number
-        ),
-        DIM,
-    )];
-    lines.push(Line::raw(""));
+        )
+    } else {
+        "not attached to a PR or issue".to_string()
+    };
+    let mut lines = vec![Line::styled(note, DIM), Line::raw("")];
     lines.extend(detail::agent_section(
         a,
         app.spinner(),
         agents::now_secs(),
         inner.width as usize,
     ));
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = p.line_count(inner.width) as u16;
+    app.detail_scroll = app.detail_scroll.min(total.saturating_sub(inner.height));
+    f.render_widget(p.scroll((app.detail_scroll, 0)), inner);
 }
 
 fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1882,6 +1883,36 @@ mod tests {
         app.pane = Pane::Detail;
         assert_eq!(color_at(&mut app, detail_x), Color::Yellow);
         assert_ne!(color_at(&mut app, list_x), Color::Yellow);
+    }
+
+    #[tokio::test]
+    async fn an_imported_session_shows_its_conversation_in_the_details() {
+        let mut app = demo_app();
+        let mut a = agent_for("fix the build", State::NeedsInput);
+        a.external = true;
+        a.origin.item_id = String::new();
+        a.origin.url = String::new();
+        a.origin.number = 0;
+        a.origin.repo = String::new();
+        a.thread = vec![
+            crate::agents::Turn {
+                role: "user".into(),
+                text: "please fix the build".into(),
+            },
+            crate::agents::Turn {
+                role: "assistant".into(),
+                text: "It fails on lint.\n\nShould I fix it or skip it?".into(),
+            },
+        ];
+        a.id = "codex:zz".into();
+        app.agents.push(a);
+        app.pane = Pane::Agents;
+        app.select_agent("codex:zz".into());
+        let out = render(&mut app, 200, 40);
+        assert!(out.contains("started outside pane"), "{out}");
+        assert!(out.contains("please fix the build"));
+        assert!(out.contains("Should I fix it or skip it?"));
+        assert!(out.contains("you") && out.contains("codex"));
     }
 
     #[tokio::test]

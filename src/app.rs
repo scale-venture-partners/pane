@@ -138,6 +138,8 @@ pub struct App {
     pub ghost: Option<Item>,
     pub agents: Vec<Agent>,
     pub pane: Pane,
+    /// The right column shows the selected agent itself, because it has no PR or issue to show.
+    pub card: bool,
     /// Width of the agents column; `None` picks one from the terminal width.
     /// The last prompt that was cancelled with text in it, offered again next time.
     pub draft: Option<String>,
@@ -236,6 +238,7 @@ impl App {
             ghost: None,
             agents: vec![],
             pane: Pane::List,
+            card: false,
             draft: None,
             compose_chips: vec![],
             dismissed: HashSet::new(),
@@ -394,6 +397,7 @@ impl App {
     }
 
     fn select(&mut self, id: Option<String>) {
+        self.card = false;
         self.drop_ghost_unless(id.as_deref());
         if let Some(id) = &id {
             self.fresh.remove(id);
@@ -560,6 +564,7 @@ impl App {
     /// One column to the left; the agents column is the edge.
     fn pane_left(&mut self) {
         match self.pane {
+            Pane::Detail if self.card => self.pane = Pane::Agents,
             Pane::Detail => self.pane = Pane::List,
             Pane::List => self.focus_agent_list(),
             Pane::Agents => {}
@@ -569,6 +574,7 @@ impl App {
     /// One column to the right; from an agent this goes to its PR or issue.
     fn pane_right(&mut self) {
         match self.pane {
+            Pane::Agents if self.card => self.pane = Pane::Detail,
             Pane::Agents => self.go_linked(),
             Pane::List if self.selected.is_some() => self.pane = Pane::Detail,
             _ => {}
