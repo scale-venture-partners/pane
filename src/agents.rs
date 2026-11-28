@@ -93,6 +93,12 @@ pub struct Agent {
     /// The end of an imported session's conversation, oldest first.
     #[serde(default)]
     pub thread: Vec<Turn>,
+    /// The CLI's own id for an imported session, used to message it.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// A run that only hands a message to another session; it is hidden once it succeeds.
+    #[serde(default)]
+    pub transient: bool,
 }
 
 /// Where an agent sits in the inbox, most urgent first.
@@ -163,6 +169,8 @@ impl Agent {
             branch: None,
             cwd: None,
             thread: vec![],
+            session: None,
+            transient: false,
         }
     }
 

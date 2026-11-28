@@ -568,12 +568,17 @@ fn into_agent(r: Raw, mut g: GitInfo) -> Agent {
         is_pr: false,
         url: String::new(),
     };
+    let session = r
+        .session
+        .clone()
+        .or_else(|| r.id.split_once(':').map(|(_, s)| s.to_string()));
     let mut a = Agent::new(r.id, r.backend, r.title, origin, r.source, r.started);
     a.state = r.state;
     a.external = true;
     a.branch = g.branch;
     a.cwd = Some(r.cwd);
     a.thread = r.turns;
+    a.session = session;
     a.finished_at = Some(r.updated.max(r.started));
     if r.state == State::Failed {
         a.error = Some("stopped".into());

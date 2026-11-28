@@ -121,12 +121,17 @@ async fn main() -> Result<()> {
         });
     }
 
+    let sessions_refresh = Arc::new(Notify::new());
     if !demo && cfg.import_sessions {
-        let (import_tx, import_cfg) = (tx.clone(), cfg.clone());
+        let (import_tx, import_cfg, import_wake) =
+            (tx.clone(), cfg.clone(), sessions_refresh.clone());
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(45));
             loop {
-                iv.tick().await;
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = import_wake.notified() => tokio::time::sleep(Duration::from_secs(3)).await,
+                }
                 let c = import_cfg.clone();
                 let Ok((list, errors)) =
                     tokio::task::spawn_blocking(move || sessions::import(&c)).await
@@ -141,6 +146,7 @@ async fn main() -> Result<()> {
     }
 
     let mut app = App::new(cfg, tx, refresh);
+    app.sessions_refresh = sessions_refresh;
     if demo {
         app.load_demo();
     } else {

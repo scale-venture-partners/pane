@@ -10,6 +10,9 @@ use std::path::PathBuf;
 #[serde(deny_unknown_fields)]
 pub struct AgentCmd {
     pub command: Vec<String>,
+    /// How to send a message to an existing session of this agent. `{session}` and `{prompt}` are
+    /// replaced. Built-in for claude, codex and pi.
+    pub resume: Option<Vec<String>>,
 }
 
 /// A command that prints a JSON list of sessions to show beside pane's own agents; see
@@ -138,6 +141,25 @@ impl Config {
             }
             "codex" => Some(strs(&["codex", "exec", "--approve-for-me", "-"])),
             "pi" => Some(strs(&["pi", "-p", "{prompt}"])),
+            _ => None,
+        }
+    }
+
+    /// The command that sends `{prompt}` to the existing session `{session}` of a backend.
+    pub fn resume_command(&self, name: &str) -> Option<Vec<String>> {
+        if let Some(r) = self.agents.get(name).and_then(|c| c.resume.clone()) {
+            return Some(r);
+        }
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        match name {
+            "claude" => {
+                let mut v = strs(&["claude", "--bg", "--resume", "{session}"]);
+                v.extend(self.claude_args.iter().cloned());
+                v.push("{prompt}".into());
+                Some(v)
+            }
+            "codex" => Some(strs(&["codex", "exec", "resume", "{session}", "{prompt}"])),
+            "pi" => Some(strs(&["pi", "-p", "--session", "{session}", "{prompt}"])),
             _ => None,
         }
     }
@@ -323,6 +345,29 @@ mod tests {
         };
         let e = c.validate().unwrap_err().to_string();
         assert!(e.contains("ghost") && e.contains("claude"), "{e}");
+    }
+
+    #[test]
+    fn resume_commands_exist_for_the_presets_and_can_be_configured() {
+        let c = Config::default();
+        let claude = c.resume_command("claude").unwrap();
+        assert_eq!(&claude[..4], ["claude", "--bg", "--resume", "{session}"]);
+        assert_eq!(claude.last().unwrap(), "{prompt}");
+        assert!(claude.contains(&"--permission-mode".to_string()));
+        assert!(c
+            .resume_command("codex")
+            .unwrap()
+            .contains(&"resume".to_string()));
+        assert!(c
+            .resume_command("pi")
+            .unwrap()
+            .contains(&"--session".to_string()));
+        assert!(c.resume_command("mine").is_none());
+        let c: Config = toml::from_str(
+            "[agents.mine]\ncommand = [\"m\"]\nresume = [\"m\", \"--to\", \"{session}\", \"{prompt}\"]",
+        )
+        .unwrap();
+        assert_eq!(c.resume_command("mine").unwrap()[2], "{session}");
     }
 
     #[test]

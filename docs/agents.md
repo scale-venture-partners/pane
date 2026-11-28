@@ -94,12 +94,15 @@ The command runs every 45 seconds with no shell; a non-zero exit is shown in the
 | Key | Where | Meaning |
 | --- | --- | --- |
 | `←` `→` | anywhere | move focus between agents, list and details |
-| `1` `2` `3` | anywhere | focus the PR list, the issue list, the agents; `Tab` toggles PRs and issues |
+| `1` `2` `3` | anywhere | focus the PR list, the issue list, the agents |
+| `Tab` `Shift+Tab` | anywhere | cycle agents → PRs → issues |
+| `/` | list, agents | filter the focused column; each has its own filter |
 | `<` `>` | anywhere | shrink / grow the focused column |
 | `g` | anywhere | jump between an agent and its PR or issue |
 | `p` | anywhere | next agent that needs input |
 | `n` | PR, issue, agent | open the prompt editor for a new agent on the selected item |
-| `s` | agent, PR | answer an agent that needs input |
+| `Enter` | anywhere | talk: message the selected agent, or the agent on the selected PR or issue; with none, start one |
+| `s` | agent, PR | message the agent here; never starts a new one |
 | `x` | agent | stop a running agent, or dismiss a finished one |
 | `r` `t` | PR | unchanged: repair, CodeRabbit |
 
@@ -114,11 +117,20 @@ keeps a draft. `Tab` cycles the backends (each alone, then all) and clicking a b
 every chosen backend gets its own run in its own worktree. Two runs of the same backend on one item
 are refused.
 
-## Answering an agent
+## Talking to an agent
 
-An agent that ends with `needs input:` stops. Pressing `s` starts a new run for the same item
-whose prompt carries the original task, the agent's last report and your answer. That works on
-every backend because it needs no session resume.
+`Enter` on an agent (or on a PR or issue that has one) opens the prompt editor addressed to it.
+
+- **An agent pane started:** a message starts a new run for the same item whose prompt carries the
+  original task, the agent's last report and your message. That needs no session resume, so it
+  works on every backend.
+- **A session pane did not start:** it is resumed in its own directory with your message.
+  Claude Code uses `claude --bg --resume <session> <message>`, which continues the session in the
+  background under the same id, so it leaves no run of its own and shows up as working at the next
+  refresh. Codex uses `codex exec resume`, and pi uses `pi --session`, as pane-run runs. Override
+  with `resume = [...]` in an `[agents.<name>]` table (`{session}` and `{prompt}` are replaced).
+  A custom source has no resume command unless you configure one.
+- **A running agent** cannot be messaged; wait for it to finish.
 
 ## Known gaps
 

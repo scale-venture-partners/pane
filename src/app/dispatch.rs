@@ -15,8 +15,8 @@ use std::time::Duration;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Target {
     New,
-    /// Answer to the agent with this id.
-    Answer(String),
+    /// A message to the agent with this id.
+    Message(String),
 }
 
 /// The prompt editor: a multi-line text area and the backends to run it on.
@@ -131,7 +131,7 @@ impl App {
             .agents
             .iter()
             .enumerate()
-            .filter(|(_, a)| !a.archived)
+            .filter(|(_, a)| !a.archived && self.agent_passes_filter(a))
             .map(|(i, a)| (a.group(self.agent_has_open_pr(a)), i))
             .collect();
         all.sort_by(|(ga, ia), (gb, ib)| {
@@ -149,6 +149,25 @@ impl App {
             }
         }
         out
+    }
+
+    /// Every word of the agents filter appears in the agent's name, report, repo or CLI.
+    fn agent_passes_filter(&self, a: &Agent) -> bool {
+        if self.agent_filter.is_empty() {
+            return true;
+        }
+        let hay = format!(
+            "{} {} {} {}",
+            a.headline(),
+            a.prompt,
+            a.origin.label(),
+            a.backend
+        )
+        .to_lowercase();
+        self.agent_filter
+            .to_lowercase()
+            .split_whitespace()
+            .all(|w| hay.contains(w))
     }
 
     pub fn visible_agent_ids(&self) -> Vec<String> {
@@ -410,7 +429,15 @@ impl App {
             worktree: runner::worktree_dir(&id),
             use_worktree: self.cfg.claude_worktree,
             log,
+            cwd: None,
+            session: None,
         };
+        self.launch(id, spec);
+        true
+    }
+
+    /// Runs the spec in the background and reports back with the agent's id.
+    fn launch(&mut self, id: String, spec: runner::Spec) {
         let (tx, cfg) = (self.tx.clone(), self.cfg.clone());
         tokio::spawn(async move {
             let (pid_tx, pid_id) = (tx.clone(), id.clone());
@@ -421,7 +448,6 @@ impl App {
             .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::AgentDone(id, r));
         });
-        true
     }
 
     /// A run of this backend started from pane is working on the item.
@@ -477,10 +503,23 @@ impl App {
     }
 
     fn after_agent_ended(&mut self, id: &str, ran: bool) {
+        if let Some(a) = self.agents.iter_mut().find(|a| a.id == id) {
+            if a.transient && a.state == State::Done {
+                a.archived = true;
+                let backend = a.backend.clone();
+                self.set_status(
+                    format!("message sent: {backend} continues in the background"),
+                    false,
+                );
+                self.persist(id);
+                self.sessions_refresh.notify_one();
+                return;
+            }
+        }
         let Some(a) = self.agents.iter().find(|a| a.id == id) else {
             return;
         };
-        let what = format!("{}#{}", a.origin.repo, a.origin.number);
+        let what = a.origin.label();
         let head = crate::ui::truncate(&a.headline(), 110);
         let (item_id, repo_full) = (a.origin.item_id.clone(), a.origin.repo_full.clone());
         let (text, error) = match a.state {
@@ -495,7 +534,7 @@ impl App {
         self.persist(id);
         // Even a failed or partial run may have pushed, and a push restarts CI: show the new
         // checks soon instead of the old, passing ones. It may also have opened a PR.
-        if ran {
+        if ran && !repo_full.is_empty() {
             self.mark_stale(Some(&item_id));
             if self.selected.as_deref() == Some(item_id.as_str()) {
                 self.ensure_detail();
@@ -580,42 +619,98 @@ impl App {
         self.agents = loaded;
     }
 
-    /// `s`: answer an agent that is waiting for input.
-    pub fn edit_answer(&mut self) {
-        let id = if self.pane == Pane::Agents {
-            self.selected_agent().map(|a| a.id.clone())
-        } else {
-            self.selected_item().and_then(|i| {
-                self.agents_for(&i)
-                    .into_iter()
-                    .find(|a| a.state == State::NeedsInput)
-                    .map(|a| a.id.clone())
-            })
+    /// The agent that best answers "who is on this?": one waiting on you, else the latest that
+    /// is not running, else a running one.
+    fn best_agent_for(&self, item: &Item) -> Option<String> {
+        let list = self.agents_for(item);
+        list.iter()
+            .find(|a| a.state == State::NeedsInput)
+            .or_else(|| list.iter().find(|a| !a.is_running()))
+            .or_else(|| list.first())
+            .map(|a| a.id.clone())
+    }
+
+    /// `Enter`: talk to the selected agent. On a PR or issue that is its agent, or, with none,
+    /// a new agent for the item.
+    pub fn talk(&mut self) {
+        if self.pane == Pane::Agents {
+            self.message_agent(self.agent_sel.clone());
+            return;
+        }
+        let Some(item) = self.selected_item() else {
+            return;
         };
-        match id.and_then(|id| self.agents.iter().find(|a| a.id == id)) {
-            Some(a) if a.external => self.set_status(
-                format!(
-                    "pane did not start this session: answer it in {}",
-                    a.backend
-                ),
-                true,
-            ),
-            Some(a) if a.state == State::NeedsInput => {
-                self.mode = Mode::Compose(Box::new(Compose {
-                    area: TextArea::default(),
-                    target: Target::Answer(a.id.clone()),
-                    title: format!("Answer {} on {}", a.backend, a.origin.label()),
-                    backends: vec![a.backend.clone()],
-                    chosen: vec![true],
-                }));
-            }
-            _ => self.set_status("no agent here is waiting for input", true),
+        match self.best_agent_for(&item) {
+            Some(id) => self.message_agent(Some(id)),
+            None => self.edit_agent_prompt(String::new()),
         }
     }
 
-    /// Starts a new run for the same item that carries the agent's report and your answer, which
-    /// works on every backend because it needs no session resume.
-    fn answer_agent(&mut self, id: String, answer: String) {
+    /// `s`: message the agent here; never starts a new one.
+    pub fn message_only(&mut self) {
+        let id = if self.pane == Pane::Agents {
+            self.agent_sel.clone()
+        } else {
+            self.selected_item().and_then(|i| self.best_agent_for(&i))
+        };
+        if id.is_none() {
+            self.set_status("no agent here: press n to start one", true);
+            return;
+        }
+        self.message_agent(id);
+    }
+
+    fn message_agent(&mut self, id: Option<String>) {
+        let Some(a) = id.and_then(|id| self.agents.iter().find(|a| a.id == id)) else {
+            self.set_status("select an agent first", true);
+            return;
+        };
+        if a.is_running() {
+            let backend = a.backend.clone();
+            self.set_status(
+                format!("{backend} is still working: message it when it finishes"),
+                true,
+            );
+            return;
+        }
+        if a.external {
+            if a.session.is_none() {
+                self.set_status("that session has no id to message it by", true);
+                return;
+            }
+            if self.cfg.resume_command(&a.backend).is_none() {
+                let b = a.backend.clone();
+                self.set_status(
+                    format!(
+                        "pane cannot message {b} sessions: add `resume = [...]` to [agents.{b}]"
+                    ),
+                    true,
+                );
+                return;
+            }
+        }
+        let verb = if a.state == State::NeedsInput {
+            "Answer"
+        } else {
+            "Message"
+        };
+        let what = if a.origin.label().is_empty() {
+            crate::ui::truncate(&a.prompt, 40)
+        } else {
+            a.origin.label()
+        };
+        self.mode = Mode::Compose(Box::new(Compose {
+            area: TextArea::default(),
+            target: Target::Message(a.id.clone()),
+            title: format!("{verb} {} · {what}", a.backend),
+            backends: vec![a.backend.clone()],
+            chosen: vec![true],
+        }));
+    }
+
+    /// Sends your message to an agent. A run pane started gets a follow-up run that carries its
+    /// report and your message; a session started elsewhere is resumed with the message.
+    fn send_message(&mut self, id: String, text: String) {
         if self.demo {
             self.set_status("demo mode: agents are disabled", true);
             return;
@@ -623,22 +718,69 @@ impl App {
         let Some(old) = self.agents.iter().find(|a| a.id == id).cloned() else {
             return;
         };
+        if old.external {
+            self.resume_external(&old, text);
+            return;
+        }
         let Some(item) = self.item_by_id(&old.origin.item_id).cloned() else {
             self.set_status("its PR or issue is no longer listed", true);
             return;
         };
         let task = format!(
-            "You were asked: {}\n\nYour last report was:\n{}\n\nThe user's answer to your question: {answer}\n\nContinue the task.",
+            "You were asked: {}\n\nYour last report was:\n{}\n\nThe user's message: {text}\n\nContinue the task.",
             old.prompt,
             old.summary.as_deref().unwrap_or("(none)")
         );
-        if self.spawn_agent(item, old.backend.clone(), format!("↩ {answer}"), task) {
+        if self.spawn_agent(item, old.backend.clone(), format!("↩ {text}"), task) {
             if let Some(o) = self.agents.iter_mut().find(|a| a.id == id) {
                 o.archived = true;
             }
             self.persist(&id);
             self.ensure_agent_selection();
         }
+    }
+
+    /// Resumes a session that pane did not start, in its own directory, with `text` as the next
+    /// message. A command that only hands the message over (`--bg`) leaves no run behind.
+    fn resume_external(&mut self, old: &Agent, text: String) {
+        let (Some(session), Some(template)) =
+            (old.session.clone(), self.cfg.resume_command(&old.backend))
+        else {
+            self.set_status("pane cannot message that session", true);
+            return;
+        };
+        let Some(cwd) = old.cwd.clone().filter(|d| d.is_dir()) else {
+            self.set_status("the session's directory no longer exists", true);
+            return;
+        };
+        let id = agents::new_id();
+        let log = runner::log_dir().join(format!("{}-resume-{id}.log", old.backend));
+        let mut agent = Agent::new(
+            id.clone(),
+            old.backend.clone(),
+            format!("↩ {text}"),
+            old.origin.clone(),
+            log.clone(),
+            agents::now_secs(),
+        );
+        agent.transient = template.iter().any(|a| a == "--bg" || a == "--background");
+        agent.cwd = Some(cwd.clone());
+        self.agents.push(agent);
+        self.persist(&id);
+        self.launch(
+            id,
+            runner::Spec {
+                template,
+                repo_full: String::new(),
+                base_branch: None,
+                prompt: text,
+                worktree: std::path::PathBuf::new(),
+                use_worktree: false,
+                log,
+                cwd: Some(cwd),
+                session: Some(session),
+            },
+        );
     }
 
     /// `x` in the agents column: stop a running agent (after a confirmation) or dismiss a
@@ -767,8 +909,8 @@ impl App {
                 }
                 None
             }
-            Target::Answer(id) => {
-                self.answer_agent(id, task);
+            Target::Message(id) => {
+                self.send_message(id, task);
                 None
             }
         }

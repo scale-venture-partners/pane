@@ -56,3 +56,4 @@ repo_roots = ["~/code", "~/src"]
 # the current directory.
 # [agents.mine]
 # command = ["my-agent", "--non-interactive", "{prompt}"]
+# resume = ["my-agent", "--session", "{session}", "{prompt}"]   # to message its sessions

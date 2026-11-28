@@ -71,14 +71,17 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | --- | --- |
 | `↑` `↓` `j` `k` | move |
 | `←` `→` `h` `l` | move focus between the agents, list and details columns |
-| `Enter` / `Esc` | list: focus the details; agent: go to its PR; `Esc` clears a filter or returns to the list |
+| `Enter` | **talk**: on an agent, message it; on a PR or issue, message its agent or, with none, start one |
+| `→` `l` | agent: go to its PR or issue; list: focus the details |
+| `Esc` | clear the focused column's filter, or return from the details to the list |
 | `<` `>` `,` `.` | shrink / grow the focused column (you can also drag a border) |
-| `Tab` `1` `2` `3` | switch PRs / issues; focus the agents column |
+| `Tab` / `Shift+Tab` | cycle agents → PRs → issues (and back) |
+| `1` `2` `3` | jump to the PR list, the issue list, the agents |
 | `g` | jump between an agent and its PR or issue |
 | `p` | next agent that needs input |
 | `n` | new agent on the selected PR or issue: opens a prompt editor |
-| `s` | answer an agent that needs input |
-| `/` | filter by text |
+| `s` | message the agent on this row or PR (never starts a new one) |
+| `/` | filter the focused column by text (agents have their own filter) |
 | `i` | only my items |
 | `u` `F5` | update now |
 | `o` `y` | open in browser, copy URL |
@@ -136,7 +139,7 @@ Agents are grouped by what needs you: **Needs input**, **Ready for review**, **R
 - **Sessions you started yourself:** when pane starts, and every 45 seconds after, it reads the sessions of every installed CLI and lists them with the agents it started. Claude Code sessions come from `claude agents --json`, Codex sessions from `~/.codex/sessions` (or `$CODEX_HOME`), pi sessions from `~/.pi/agent/sessions` (or `$PI_CODING_AGENT_DIR`). Waiting and running sessions are always shown, finished ones for `import_days` days. A session in a git checkout whose branch is a PR's head branch is attached to that PR. pane cannot answer or stop a session it did not start (it says where to do that); `x` dismisses a finished one, and it stays dismissed. Sessions are dated by their last activity, and one with none for `import_days` days is hidden whatever its state, so abandoned threads do not pile up. Selecting an imported agent shows the end of its conversation in the details column. Set `import_sessions = false` to turn this off.
 - **Other tools:** a `[sources.<name>]` table with a `command` that prints a JSON list of runs adds them to the same column; the format is in [`docs/agents.md`](docs/agents.md).
 - **Start one:** `r` (repair a PR), `t` (CodeRabbit threads) or `n` (any prompt, on a PR or an issue) open a prompt editor: a window with word wrapping, cursor movement and paste (multi-line pastes keep their lines). `Enter` runs it; `\` then `Enter` or `Alt+Enter` adds a line; `Esc` cancels but keeps the text as a draft for the next prompt. The row of agent names at the top shows which CLIs will run it: `Tab` steps through each one alone and then all of them, and clicking a name toggles it, so one prompt can run on Claude Code, Codex and pi at once (each in its own worktree). Starting the prompt with `@codex` runs only that one.
-- **Answer one:** an agent that ends with `needs input:` stops and moves to **Needs input**. `s` starts a new run for the same item whose prompt carries the original task, the agent's report and your answer. This needs no session resume, so it works on every backend.
+- **Talk to one:** press `Enter` on an agent (or on its PR) and type. An agent that ends with `needs input:` stops and moves to **Needs input**; a message to it, or to any finished agent, starts a new run for the same item whose prompt carries the original task, the agent's report and your message, so it works on every backend. A session pane did not start is resumed in its own directory with your message: `claude --bg --resume` for Claude Code (it continues in the background under the same id), `codex exec resume` and `pi --session` for the others; set `resume = [...]` in an `[agents.<name>]` table to change that. An agent that is still working cannot be messaged; wait for it to finish.
 - **Stop one:** `x` in the agents column (asks first). On a finished agent it dismisses it.
 - **Backends:** built-in presets run `claude -p`, `codex exec` and `pi -p`. Any other CLI works with a table in the config:
 

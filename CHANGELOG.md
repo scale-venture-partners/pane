@@ -15,6 +15,7 @@ First public version.
 - Actions: open in browser, copy URL, comment, approve, merge, close, toggle draft. Writes ask for confirmation.
 - Merged or closed items stay on screen, marked, until you navigate away.
 - Agents: run any coding CLI (`claude`, `codex` and `pi` are built in; others via `[agents.<name>]`) in the background on a PR or issue, in a pane-managed git worktree. `r` repairs a PR, `t` works through CodeRabbit threads, `n` starts a run with any prompt (`@name` picks the backend), `s` answers an agent that ended with `needs input:`, `x` stops or dismisses one.
+- Talk to agents: `Enter` on an agent, or on a PR or issue that has one, opens a message prompt (a follow-up run for runs pane started, a resumed session for ones it did not); `Tab` cycles agents, PRs and issues; `/` filters the agents column separately.
 - Three always-open columns (agents, list, details) with `←`/`→` focus, `<` `>` and mouse-drag resizing that is remembered, and a prompt editor window with word wrapping, paste and a kept draft that can start one prompt on several backends at once.
 - Custom session sources: `[sources.<name>]` runs a command that prints a JSON list of runs and shows them in the agents column, so any tool's runs can appear next to the built-in ones.
 - Sessions started outside pane are listed with its own runs: Claude Code (`claude agents --json`), Codex and pi (their session files), attached to a PR by branch.

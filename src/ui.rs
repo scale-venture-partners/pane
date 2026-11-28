@@ -621,8 +621,11 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     if app.mine {
         spans.push(Span::styled("mine ", Color::Cyan));
     }
-    if !app.filter.is_empty() {
-        spans.push(Span::styled(format!("/{} ", app.filter), Color::Cyan));
+    if !app.active_filter().is_empty() {
+        spans.push(Span::styled(
+            format!("/{} ", app.active_filter()),
+            Color::Cyan,
+        ));
     }
 
     let mut right = vec![];
@@ -958,7 +961,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let line = match &app.mode {
         Mode::Filter => Line::from(vec![
             Span::styled(" /", Color::Cyan),
-            Span::raw(app.filter.clone()),
+            Span::raw(app.active_filter().to_string()),
             Span::styled("█", DIM),
             Span::styled("   enter keep · esc clear", DIM),
         ]),
@@ -1017,34 +1020,43 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 let mut p = vec![("←→", "pane"), ("o", "browser")];
                 match app.pane {
                     Pane::Agents => {
-                        p.push(("↑↓", "move"));
-                        match app.selected_agent().map(|a| a.state) {
-                            Some(State::NeedsInput) => p.push(("s", "answer")),
-                            Some(State::Running) => p.push(("x", "stop")),
-                            Some(_) => p.push(("x", "dismiss")),
+                        let talk = match app.selected_agent() {
+                            Some(a) if a.is_running() => "(running)",
+                            Some(a) if a.state == State::NeedsInput => "answer",
+                            _ => "message",
+                        };
+                        p.extend([("↑↓", "move"), ("enter", talk), ("→", "its PR")]);
+                        match app.selected_agent().map(|a| a.is_running()) {
+                            Some(true) => p.push(("x", "stop")),
+                            Some(false) => p.push(("x", "dismiss")),
                             None => {}
                         }
-                        p.extend([("n", "agent"), ("p", "pending")]);
+                        p.extend([("n", "new"), ("p", "pending"), ("/", "filter")]);
                     }
                     Pane::List => {
+                        let has_agent = app
+                            .selected_item()
+                            .is_some_and(|i| !app.agents_for(&i).is_empty());
                         p.extend([
                             ("↑↓", "move"),
+                            (
+                                "enter",
+                                if has_agent {
+                                    "message agent"
+                                } else {
+                                    "new agent"
+                                },
+                            ),
+                            ("tab", "next list"),
                             ("/", "filter"),
                             ("i", "mine"),
-                            ("n", "agent"),
                         ]);
-                        if let Some(item) = app.selected_item() {
-                            let agents = app.agents_for(&item);
-                            if agents.iter().any(|a| a.state == State::NeedsInput) {
-                                p.push(("s", "answer"));
-                            }
-                            if !agents.is_empty() {
-                                p.push(("g", "agent"));
-                            }
+                        if has_agent {
+                            p.push(("g", "agents"));
                         }
                     }
                     Pane::Detail => {
-                        p.extend([("↑↓", "scroll"), ("n", "agent")]);
+                        p.extend([("↑↓", "scroll"), ("enter", "agent"), ("←", "back")]);
                         if app.tab == Tab::Prs {
                             p.extend([("d", "diff"), ("]", "next file")]);
                         }
@@ -1094,8 +1106,9 @@ fn reserve_for_status(width: u16, right: &[Span]) -> usize {
 /// Keeps as many hints as fit in `budget` columns, dropping the least important first.
 /// Importance runs: help, open, move, answer, repair, coderabbit, approve, merge, agent, then the rest.
 fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &'a str)> {
-    const ORDER: [&str; 18] = [
-        "?", "←→", "↑↓", "s", "r", "t", "a", "m", "n", "g", "w", "x", "c", "p", "/", "d", "]", "<>",
+    const ORDER: [&str; 21] = [
+        "?", "enter", "←→", "↑↓", "→", "tab", "r", "t", "a", "m", "n", "g", "w", "x", "c", "p",
+        "/", "d", "]", "<>", "←",
     ];
     let rank = |k: &str| ORDER.iter().position(|o| *o == k).unwrap_or(ORDER.len());
     let mut by_rank: Vec<usize> = (0..pairs.len()).collect();
@@ -1201,18 +1214,19 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("↑↓ j k", "move selection"),
         ("home end", "first / last"),
         ("← →  h l", "move between agents, list and details"),
-        ("enter", "agent: go to its PR; list: details"),
+        ("enter", "talk: message the agent (or start one)"),
+        ("s", "message the agent on this row or PR"),
+        ("→  l", "agent: its PR; list: details"),
         ("esc", "clear filter / back to the list"),
         ("space b", "scroll details (page)"),
         ("< >  , .", "shrink / grow the focused column"),
         ("drag", "a column border to resize"),
-        ("tab 1 2", "switch PRs / issues"),
-        ("3", "focus the agents column"),
+        ("tab", "cycle agents, PRs, issues (shift: back)"),
+        ("1 2 3", "PRs / issues / agents"),
         ("g", "jump between an agent and its PR"),
         ("p", "next agent that needs input"),
         ("n", "new agent on the PR or issue"),
-        ("s", "answer an agent that needs input"),
-        ("/", "filter by text"),
+        ("/", "filter the focused column"),
         ("i", "only my items"),
         ("u  F5", "update now"),
         ("o", "open in browser"),
@@ -1919,11 +1933,11 @@ mod tests {
     async fn help_lists_the_agent_keys() {
         let mut app = app_with_items();
         app.mode = Mode::Help;
-        let out = render(&mut app, 100, 40);
+        let out = render(&mut app, 120, 40);
         for k in [
             "new agent",
             "next agent that needs input",
-            "answer an agent",
+            "talk: message the agent",
         ] {
             assert!(out.contains(k), "{k}");
         }

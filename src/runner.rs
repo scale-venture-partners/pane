@@ -164,12 +164,21 @@ pub struct Invocation {
 
 /// Fills in a backend command template. `{prompt}` in any argument is replaced by the prompt and
 /// nothing is written to stdin; with no placeholder the prompt goes to stdin.
-pub fn invocation(template: &[String], prompt: &str) -> Result<Invocation> {
+pub fn invocation(template: &[String], prompt: &str, session: Option<&str>) -> Result<Invocation> {
     let Some((program, rest)) = template.split_first() else {
         bail!("the agent command is empty");
     };
     let inline = rest.iter().any(|a| a.contains("{prompt}"));
-    let args = rest.iter().map(|a| a.replace("{prompt}", prompt)).collect();
+    if session.is_none() && rest.iter().any(|a| a.contains("{session}")) {
+        bail!("the command needs a session id");
+    }
+    let args = rest
+        .iter()
+        .map(|a| {
+            a.replace("{session}", session.unwrap_or(""))
+                .replace("{prompt}", prompt)
+        })
+        .collect();
     Ok(Invocation {
         program: program.clone(),
         args,
@@ -375,6 +384,10 @@ pub struct Spec {
     pub worktree: PathBuf,
     pub use_worktree: bool,
     pub log: PathBuf,
+    /// Run here instead of in the repository's checkout or a worktree.
+    pub cwd: Option<PathBuf>,
+    /// The session a `{session}` in the command refers to.
+    pub session: Option<String>,
 }
 
 /// Locates the checkout, runs the backend there (in a fresh worktree unless disabled), then tidies
@@ -384,19 +397,26 @@ pub async fn run(
     spec: Spec,
     on_spawn: impl FnOnce(u32) + Send + 'static,
 ) -> Result<Outcome> {
-    let (roots, repo_full) = (cfg.repo_roots.clone(), spec.repo_full.clone());
-    let repo = tokio::task::spawn_blocking(move || find_checkout(&roots, &repo_full)).await??;
-    let inv = invocation(&spec.template, &spec.prompt)?;
-    let cwd = if spec.use_worktree {
-        let (r, p, b) = (
-            repo.clone(),
-            spec.worktree.clone(),
-            spec.base_branch.clone(),
-        );
-        tokio::task::spawn_blocking(move || add_worktree(&r, &p, b.as_deref())).await??;
-        spec.worktree.clone()
-    } else {
-        repo.clone()
+    let inv = invocation(&spec.template, &spec.prompt, spec.session.as_deref())?;
+    let mut repo = PathBuf::new();
+    let use_worktree = spec.use_worktree && spec.cwd.is_none();
+    let cwd = match &spec.cwd {
+        Some(dir) => dir.clone(),
+        None => {
+            let (roots, repo_full) = (cfg.repo_roots.clone(), spec.repo_full.clone());
+            repo = tokio::task::spawn_blocking(move || find_checkout(&roots, &repo_full)).await??;
+            if use_worktree {
+                let (r, p, b) = (
+                    repo.clone(),
+                    spec.worktree.clone(),
+                    spec.base_branch.clone(),
+                );
+                tokio::task::spawn_blocking(move || add_worktree(&r, &p, b.as_deref())).await??;
+                spec.worktree.clone()
+            } else {
+                repo.clone()
+            }
+        }
     };
     let header = format!(
         "$ cd {} && {}\n\n--- prompt ---\n{}",
@@ -418,7 +438,7 @@ pub async fn run(
     .await?;
 
     let mut kept_worktree = None;
-    if spec.use_worktree {
+    if use_worktree {
         let (r, p) = (repo, spec.worktree.clone());
         kept_worktree = tokio::task::spawn_blocking(move || cleanup_worktree(&r, &p)).await?;
         let note = match &kept_worktree {
@@ -566,13 +586,21 @@ mod tests {
     #[test]
     fn the_prompt_goes_to_stdin_unless_the_template_has_a_placeholder() {
         let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let a = invocation(&t(&["claude", "-p"]), "do it").unwrap();
+        let a = invocation(&t(&["claude", "-p"]), "do it", None).unwrap();
         assert_eq!((a.program.as_str(), a.args.len()), ("claude", 1));
         assert_eq!(a.stdin, "do it");
-        let b = invocation(&t(&["pi", "-p", "{prompt}"]), "do it").unwrap();
+        let b = invocation(&t(&["pi", "-p", "{prompt}"]), "do it", None).unwrap();
         assert_eq!(b.args, ["-p", "do it"]);
         assert_eq!(b.stdin, "");
-        assert!(invocation(&[], "x").is_err());
+        assert!(invocation(&[], "x", None).is_err());
+        let r = invocation(
+            &t(&["x", "--to", "{session}", "{prompt}"]),
+            "hi",
+            Some("s1"),
+        )
+        .unwrap();
+        assert_eq!(r.args, ["--to", "s1", "hi"]);
+        assert!(invocation(&t(&["x", "{session}"]), "hi", None).is_err());
     }
 
     #[test]
@@ -855,6 +883,8 @@ mod tests {
             worktree: root.join("wt"),
             use_worktree: true,
             log: log.clone(),
+            cwd: None,
+            session: None,
         };
         let pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let p2 = pid.clone();

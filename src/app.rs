@@ -138,6 +138,10 @@ pub struct App {
     pub ghost: Option<Item>,
     pub agents: Vec<Agent>,
     pub pane: Pane,
+    /// Filter for the agents column; `filter` is for the list.
+    pub agent_filter: String,
+    /// Wakes the session importer, e.g. after a message was sent to a session.
+    pub sessions_refresh: Arc<Notify>,
     /// The right column shows the selected agent itself, because it has no PR or issue to show.
     pub card: bool,
     /// Width of the agents column; `None` picks one from the terminal width.
@@ -238,6 +242,8 @@ impl App {
             ghost: None,
             agents: vec![],
             pane: Pane::List,
+            agent_filter: String::new(),
+            sessions_refresh: Arc::new(Notify::new()),
             card: false,
             draft: None,
             compose_chips: vec![],
@@ -558,6 +564,20 @@ impl App {
             self.tab = tab;
             self.selected = None;
             self.ensure_selection();
+        }
+    }
+
+    /// `Tab`: agents, then PRs, then issues, then around again.
+    fn cycle_focus(&mut self, forward: bool) {
+        let at = match (self.pane, self.tab) {
+            (Pane::Agents, _) => 0,
+            (_, Tab::Prs) => 1,
+            (_, Tab::Issues) => 2,
+        };
+        match (at + if forward { 1 } else { 2 }) % 3 {
+            0 => self.focus_agent_list(),
+            1 => self.switch_tab(Tab::Prs),
+            _ => self.switch_tab(Tab::Issues),
         }
     }
 
@@ -1002,20 +1022,39 @@ impl App {
         }
     }
 
+    /// The filter the focused column uses.
+    pub fn active_filter(&self) -> &str {
+        if self.pane == Pane::Agents {
+            &self.agent_filter
+        } else {
+            &self.filter
+        }
+    }
+
     fn on_key_filter(&mut self, k: KeyEvent) {
+        let agents = self.pane == Pane::Agents;
+        let f = if agents {
+            &mut self.agent_filter
+        } else {
+            &mut self.filter
+        };
         match k.code {
             KeyCode::Enter => self.mode = Mode::Normal,
             KeyCode::Esc => {
-                self.filter.clear();
+                f.clear();
                 self.mode = Mode::Normal;
             }
             KeyCode::Backspace => {
-                self.filter.pop();
+                f.pop();
             }
-            KeyCode::Char(c) => self.filter.push(c),
+            KeyCode::Char(c) => f.push(c),
             _ => {}
         }
-        self.ensure_selection();
+        if agents {
+            self.ensure_agent_selection();
+        } else {
+            self.ensure_selection();
+        }
     }
 
     fn on_key_comment(&mut self, k: KeyEvent) {
@@ -1112,9 +1151,8 @@ impl App {
         match code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.switch_tab(if is_pr { Tab::Issues } else { Tab::Prs })
-            }
+            KeyCode::Tab => self.cycle_focus(true),
+            KeyCode::BackTab => self.cycle_focus(false),
             KeyCode::Char('1') => self.switch_tab(Tab::Prs),
             KeyCode::Char('2') => self.switch_tab(Tab::Issues),
             KeyCode::Char('3') => self.focus_agent_list(),
@@ -1136,10 +1174,14 @@ impl App {
                     self.move_focused(-page);
                 }
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.pane_right(),
+            KeyCode::Enter => self.talk(),
+            KeyCode::Right | KeyCode::Char('l') => self.pane_right(),
             KeyCode::Left | KeyCode::Char('h') => self.pane_left(),
             KeyCode::Esc => {
-                if !self.filter.is_empty() {
+                if self.pane == Pane::Agents && !self.agent_filter.is_empty() {
+                    self.agent_filter.clear();
+                    self.ensure_agent_selection();
+                } else if self.pane != Pane::Agents && !self.filter.is_empty() {
                     self.filter.clear();
                     self.ensure_selection();
                 } else if self.pane == Pane::Detail {
@@ -1215,7 +1257,7 @@ impl App {
             KeyCode::Char('x') => self.confirm(Op::Close),
             KeyCode::Char('g') => self.go_linked(),
             KeyCode::Char('p') => self.jump_pending(),
-            KeyCode::Char('s') => self.edit_answer(),
+            KeyCode::Char('s') => self.message_only(),
             KeyCode::Char('n') => {
                 let prefill = match self.dispatch_item() {
                     Some(i) if i.kind == gh::Kind::Issue => self.cfg.issue_prompt.clone(),
@@ -1252,8 +1294,14 @@ impl App {
         match &mut self.mode {
             Mode::Compose(c) => c.area.insert_str(&text),
             Mode::Filter => {
-                self.filter.push_str(&text.replace(['\n', '\r'], " "));
-                self.ensure_selection();
+                let t = text.replace(['\n', '\r'], " ");
+                if self.pane == Pane::Agents {
+                    self.agent_filter.push_str(&t);
+                    self.ensure_agent_selection();
+                } else {
+                    self.filter.push_str(&t);
+                    self.ensure_selection();
+                }
             }
             Mode::Comment => self.input.push_str(&text.replace('\r', "")),
             _ => {}
@@ -1508,9 +1556,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enter_moves_to_the_details_and_esc_returns_to_the_list() {
+    async fn enter_on_an_item_without_agents_starts_one_and_l_opens_the_details() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::New));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.pane, Pane::Detail);
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.pane, Pane::List);
@@ -2113,7 +2164,7 @@ mod tests {
         waiting.backend = "codex".into();
         app.agents.push(waiting);
         press(&mut app, KeyCode::Char('s'));
-        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::Answer("w".into())));
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::Message("w".into())));
         for c in "per key".chars() {
             press(&mut app, KeyCode::Char(c));
         }
@@ -2189,12 +2240,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tab_toggles_prs_and_issues_and_3_focuses_agents() {
+    async fn tab_cycles_agents_prs_and_issues_and_shift_tab_goes_back() {
         let mut app = loaded_app();
+        assert!(app.tab == Tab::Prs && app.pane == Pane::List);
         press(&mut app, KeyCode::Tab);
         assert!(app.tab == Tab::Issues && app.pane == Pane::List);
         press(&mut app, KeyCode::Tab);
-        assert!(app.tab == Tab::Prs);
+        assert_eq!(app.pane, Pane::Agents);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.tab == Tab::Prs && app.pane == Pane::List);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.pane, Pane::Agents);
+        press(&mut app, KeyCode::BackTab);
+        assert!(app.tab == Tab::Issues);
         press(&mut app, KeyCode::Char('3'));
         assert_eq!(app.pane, Pane::Agents);
         press(&mut app, KeyCode::Char('1'));
@@ -2364,6 +2422,7 @@ mod tests {
             "mine".into(),
             crate::config::AgentCmd {
                 command: vec!["my-agent".into()],
+                resume: None,
             },
         );
         press(&mut app, KeyCode::Char('n'));
@@ -2495,11 +2554,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn imported_sessions_cannot_be_answered_or_stopped_but_can_be_dismissed() {
+    async fn imported_sessions_can_be_messaged_but_not_stopped_and_can_be_dismissed() {
         let mut app = loaded_app();
+        let mut waiting = external("claude:1", "claude", State::NeedsInput, None);
+        waiting.session = Some("sess-1".into());
         app.on_sessions(
             vec![
-                external("claude:1", "claude", State::NeedsInput, None),
+                waiting,
                 external("codex:2", "codex", State::Running, None),
                 external("pi:3", "pi", State::Done, None),
             ],
@@ -2507,13 +2568,19 @@ mod tests {
         );
         press(&mut app, KeyCode::Char('3'));
         app.agent_sel = Some("claude:1".into());
-        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.mode, Mode::Compose(c) if c.target == Target::Message("claude:1".into())),
+            "a waiting session can be answered"
+        );
+        press(&mut app, KeyCode::Esc);
+        app.agent_sel = Some("codex:2".into());
+        press(&mut app, KeyCode::Enter);
         assert!(matches!(app.mode, Mode::Normal));
         assert!(app
             .status
             .as_ref()
-            .is_some_and(|s| s.error && s.text.contains("answer it in claude")));
-        app.agent_sel = Some("codex:2".into());
+            .is_some_and(|s| s.text.contains("still working")));
         press(&mut app, KeyCode::Char('x'));
         assert!(
             matches!(app.mode, Mode::Normal),
@@ -2524,6 +2591,13 @@ mod tests {
             .as_ref()
             .is_some_and(|s| s.text.contains("stop it in codex")));
         app.agent_sel = Some("pi:3".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.text.contains("no id")),
+            "a session without an id cannot be messaged"
+        );
         press(&mut app, KeyCode::Char('x'));
         assert!(app.agents.iter().find(|a| a.id == "pi:3").unwrap().archived);
         app.on_sessions(vec![external("pi:3", "pi", State::Done, None)], vec![]);
@@ -2561,6 +2635,199 @@ mod tests {
         app.agent_sel = Some("pi:1".into());
         app.on_sessions(vec![], vec![]);
         assert!(app.agent_sel.is_none());
+    }
+
+    #[tokio::test]
+    async fn enter_in_the_agents_column_messages_that_agent_and_names_it() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Enter);
+        let title = match &app.mode {
+            Mode::Compose(c) => c.title.clone(),
+            _ => panic!("no editor"),
+        };
+        assert!(
+            title.starts_with("Answer claude"),
+            "n1 needs input: {title}"
+        );
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        let title = match &app.mode {
+            Mode::Compose(c) => c.title.clone(),
+            _ => panic!("no editor"),
+        };
+        assert!(title.starts_with("Message claude"), "d3 is done: {title}");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal), "r2 is still running");
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.error && s.text.contains("still working")));
+    }
+
+    #[tokio::test]
+    async fn enter_on_a_pr_with_an_agent_messages_it_instead_of_starting_another() {
+        let mut app = app_with_agents();
+        app.select(Some("a1".into()));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::Message("n1".into())));
+        press(&mut app, KeyCode::Esc);
+        app.select(Some("b3".into()));
+        app.agents.retain(|a| a.origin.item_id != "b3");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::New));
+    }
+
+    #[tokio::test]
+    async fn s_never_starts_a_new_agent() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+    }
+
+    #[tokio::test]
+    async fn a_message_to_a_session_pane_did_not_start_resumes_it_in_its_directory() {
+        let (mut app, mut rx) = no_checkout_app();
+        let dir = std::env::temp_dir().join(format!("pane-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.cfg.agents.insert(
+            "mine".into(),
+            crate::config::AgentCmd {
+                command: vec!["true".into()],
+                resume: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo \"got $0 $1 in $(pwd)\"".into(),
+                    "{session}".into(),
+                    "{prompt}".into(),
+                ]),
+            },
+        );
+        let mut ext = external("mine:s1", "mine", State::Done, None);
+        ext.session = Some("s1".into());
+        ext.cwd = Some(dir.clone());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('3'));
+        app.agent_sel = Some("mine:s1".into());
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "hello");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        let run = app.agents.iter().find(|a| !a.external).unwrap().clone();
+        assert_eq!(run.prompt, "↩ hello");
+        assert!(!run.transient);
+        loop {
+            match rx.recv().await.expect("a message") {
+                Msg::AgentDone(id, r) => {
+                    app.update(Msg::AgentDone(id, r));
+                    break;
+                }
+                other => {
+                    app.update(other);
+                }
+            }
+        }
+        let run = app.agents.iter().find(|a| !a.external).unwrap();
+        assert_eq!(run.state, State::Done);
+        let log = std::fs::read_to_string(&run.log).unwrap();
+        let canonical = dir.canonicalize().unwrap();
+        assert!(log.contains("got s1 hello"), "{log}");
+        assert!(
+            log.contains(canonical.to_str().unwrap()),
+            "ran in the session's directory: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_hand_over_message_leaves_no_run_behind() {
+        let (mut app, mut rx) = no_checkout_app();
+        let dir = std::env::temp_dir().join(format!("pane-handover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.cfg.agents.insert(
+            "mine".into(),
+            crate::config::AgentCmd {
+                command: vec!["true".into()],
+                resume: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo started".into(),
+                    "--bg".into(),
+                ]),
+            },
+        );
+        let mut ext = external("mine:s2", "mine", State::NeedsInput, None);
+        ext.session = Some("s2".into());
+        ext.cwd = Some(dir.clone());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('3'));
+        app.agent_sel = Some("mine:s2".into());
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "go on");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.agents.iter().any(|a| a.transient));
+        loop {
+            match rx.recv().await.expect("a message") {
+                Msg::AgentDone(id, r) => {
+                    app.update(Msg::AgentDone(id, r));
+                    break;
+                }
+                other => {
+                    app.update(other);
+                }
+            }
+        }
+        assert!(app
+            .agents
+            .iter()
+            .filter(|a| !a.external)
+            .all(|a| a.archived));
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("message sent")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_resume_command_explains_what_to_configure() {
+        let mut app = loaded_app();
+        let mut ext = external("mine:s3", "mine", State::Done, None);
+        ext.session = Some("s3".into());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('3'));
+        app.agent_sel = Some("mine:s3".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        let t = app.status.as_ref().unwrap().text.clone();
+        assert!(
+            t.contains("resume = [...]") && t.contains("agents.mine"),
+            "{t}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_agents_filter_narrows_the_column_and_leaves_the_list_alone() {
+        let mut app = app_with_agents();
+        app.agents[0].prompt = "migrate the billing tables".into();
+        app.agents[0].report = Some("which schema?".into());
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "billing");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.visible_agent_ids(), ["n1"]);
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
+        assert!(app.filter.is_empty(), "the PR list filter is separate");
+        assert_eq!(app.active_filter(), "billing");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.agent_filter.is_empty());
+        assert_eq!(app.visible_agent_ids().len(), 3);
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.active_filter(), "");
     }
 
     #[tokio::test]
