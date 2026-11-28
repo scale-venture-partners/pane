@@ -70,14 +70,13 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | Key | Action |
 | --- | --- |
 | `↑` `↓` `j` `k` | move |
-| `←` `→` `h` `l` | move focus between the agents, list and details columns |
+| `←` `→` `h` `l` | move focus between the issues, agents, PRs and details columns |
 | `Enter` | **talk**: on an agent, message it; on a PR or issue, message its agent or, with none, start one |
-| `→` `l` | agent: go to its PR or issue; list: focus the details |
-| `Esc` | clear the focused column's filter, or return from the details to the list |
+| `Esc` | clear the focused column's filter, or return from the details to the column you came from |
 | `<` `>` `,` `.` | shrink / grow the focused column (you can also drag a border) |
-| `Tab` / `Shift+Tab` | cycle agents → PRs → issues (and back) |
-| `1` `2` `3` | jump to the PR list, the issue list, the agents |
-| `g` | jump between an agent and its PR or issue |
+| `Tab` / `Shift+Tab` | next / previous of issues → agents → PRs |
+| `1` `2` `3` | jump to issues, agents, PRs |
+| `g` | **go to**: search issues, agents and PRs; with nothing typed, what is linked to the selection |
 | `p` | next agent that needs input |
 | `n` | new agent on the selected PR or issue: opens a prompt editor |
 | `s` | message the agent on this row or PR (never starts a new one) |
@@ -132,9 +131,17 @@ When both `orgs` and `repos` are empty, pane shows items that involve you.
 
 An agent is any coding CLI that takes a prompt, works in a directory and prints a final message. pane runs them in the background and keeps them next to the PRs and issues they work on. See [`docs/agents.md`](docs/agents.md) for the design.
 
-pane is always three columns: **agents**, the **PR / issue list**, and the **details** of the selected item, which are always open. `←` and `→` move focus between them (the focused column has the bright border), and `↑` `↓` move or scroll inside it. Resize a column with `<` `>` or by dragging a border; the sizes are remembered. On a terminal narrower than 90 columns only the focused column is shown.
+pane is always four columns in the order of the work: **issues → agents → PRs**, then the **details** of whatever is selected, which are always open. `←` and `→` move focus one column (the focused column has the bright border), and `↑` `↓` move inside it or scroll the details. Resize a column with `<` `>` or by dragging a border; the sizes are remembered. On a terminal narrower than 150 columns the focused column and the details are shown, and below 90 only the focused column.
 
-Agents are grouped by what needs you: **Needs input**, **Ready for review**, **Running**, **Done**. Each row starts with two letters for the CLI (`cc` Claude Code, `cx` Codex, `pi`). Moving through the agents moves the list and details to that agent's PR, so you can read its diff, approve or merge from the agents column. `g` jumps back and forth. PR and issue rows show a marker (`?` needs input, a spinner while it runs, `✗` failed), and the details list every agent that touched the item.
+**The columns are linked.** Select an issue, an agent or a PR and the other columns move to the rows related to it, and those rows are tinted so the chain reads across: the issue, the agent working on it, the PR it opened. So `→` from an agent lands on its PR, and `←` on the issue it came from, with nothing to click. The details start with a **Linked** block listing the related issues, agents and PRs. A column with nothing linked to the selection keeps its own selection, shown dim. Links come from:
+
+- GitHub's own closing references on a PR, and `#N` or `owner/name#N` in the PR's title and description (`Closes #12`);
+- the issue or PR an agent was started from, and the PRs it opens (links in its output);
+- for sessions started elsewhere: the PR whose branch the session's directory is on, and PR or issue links in the session's title and last reply.
+
+`g` opens **go to**: type words, a number (`#42`) or `owner/name#42` to find any issue, agent or PR, with `↑` `↓` and `Enter` to jump there; with nothing typed it lists what is linked to the current selection, so `g` `Enter` follows a link. The filter (`/`) narrows the focused column only.
+
+Agents are grouped by what needs you: **Needs input**, **Ready for review**, **Running**, **Done**; a finished agent whose PR (or whose issue's closing PR) is still open counts as ready for review. Each row starts with two letters for the CLI (`cc` Claude Code, `cx` Codex, `pi`). Selecting an agent shows its own details page (where it is linked, then its report or conversation), and actions such as approve and merge apply to its PR. Issue and PR rows show a marker (`?` needs input, a spinner while it runs, `✗` failed) when an agent is on them.
 
 - **Sessions you started yourself:** when pane starts, and every 45 seconds after, it reads the sessions of every installed CLI and lists them with the agents it started. Claude Code sessions come from `claude agents --json`, Codex sessions from `~/.codex/sessions` (or `$CODEX_HOME`), pi sessions from `~/.pi/agent/sessions` (or `$PI_CODING_AGENT_DIR`). Waiting and running sessions are always shown, finished ones for `import_days` days. A session in a git checkout whose branch is a PR's head branch is attached to that PR. pane cannot answer or stop a session it did not start (it says where to do that); `x` dismisses a finished one, and it stays dismissed. Sessions are dated by their last activity, and one with none for `import_days` days is hidden whatever its state, so abandoned threads do not pile up. Selecting an imported agent shows the end of its conversation in the details column. Set `import_sessions = false` to turn this off.
 - **Other tools:** a `[sources.<name>]` table with a `command` that prints a JSON list of runs adds them to the same column. Add `spawn = [...]` and the tool is also an agent you can start from the prompt editor, and messaging its runs submits a follow-up (or uses `resume = [...]` when it has one). The format is in [`docs/agents.md`](docs/agents.md).

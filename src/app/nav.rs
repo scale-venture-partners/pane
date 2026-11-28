@@ -1,0 +1,581 @@
+//! Navigation across the workflow columns (issues, agent sessions, PRs): per-column selection,
+//! the links between them, and the go-to search.
+
+use super::{App, Mode, Pane, Tab};
+use crate::agents::{Agent, State};
+use crate::gh::{Item, Kind};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::Rect;
+use ratatui::widgets::ListState;
+
+/// Focus order, left to right.
+pub const ORDER: [Pane; 4] = [Pane::Issues, Pane::Agents, Pane::Prs, Pane::Detail];
+
+/// Ids of the rows in each column that relate to what is selected, best first.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct Links {
+    pub issues: Vec<String>,
+    pub agents: Vec<String>,
+    pub prs: Vec<String>,
+}
+
+/// Drawing state of one item column.
+#[derive(Default)]
+pub struct ListPane {
+    pub state: ListState,
+    pub row_ids: Vec<Option<String>>,
+    pub area: Rect,
+}
+
+pub fn tab_idx(tab: Tab) -> usize {
+    match tab {
+        Tab::Issues => 0,
+        Tab::Prs => 1,
+    }
+}
+
+pub fn tab_of(kind: Kind) -> Tab {
+    match kind {
+        Kind::Issue => Tab::Issues,
+        Kind::Pr => Tab::Prs,
+    }
+}
+
+impl Pane {
+    pub fn index(self) -> usize {
+        ORDER.iter().position(|p| *p == self).unwrap_or(0)
+    }
+}
+
+/// A result of the go-to search.
+pub struct GotoRow {
+    pub pane: Pane,
+    pub id: String,
+    pub title: String,
+    pub note: String,
+    pub linked: bool,
+}
+
+/// The go-to search: a query and the highlighted result.
+#[derive(Default)]
+pub struct Goto {
+    pub input: String,
+    pub sel: usize,
+}
+
+impl App {
+    pub fn items_of(&self, tab: Tab) -> &[Item] {
+        match tab {
+            Tab::Prs => &self.prs,
+            Tab::Issues => &self.issues,
+        }
+    }
+
+    pub fn filter_of(&self, tab: Tab) -> &str {
+        &self.filters[tab_idx(tab)]
+    }
+
+    pub fn matches(&self, tab: Tab, i: &Item) -> bool {
+        if self.mine && self.viewer.as_deref() != Some(i.author.as_str()) {
+            return false;
+        }
+        let filter = self.filter_of(tab);
+        if filter.is_empty() {
+            return true;
+        }
+        let labels: Vec<&str> = i.labels.iter().map(|l| l.name.as_str()).collect();
+        let hay = format!(
+            "{} {} {} #{} {}",
+            i.title,
+            i.repo_full,
+            i.author,
+            i.number,
+            labels.join(" ")
+        )
+        .to_lowercase();
+        filter
+            .to_lowercase()
+            .split_whitespace()
+            .all(|w| hay.contains(w))
+    }
+
+    /// Visible items of a column in display order, with stacked PRs nested under their base PR.
+    /// A PR whose base PR is hidden by a filter is shown at the top level.
+    pub fn visible_rows_of(&self, tab: Tab) -> Vec<(&Item, String)> {
+        let items = self.items_of(tab);
+        let shown: Vec<&Item> = super::group_order(items)
+            .into_iter()
+            .map(|i| &items[i])
+            .filter(|i| self.matches(tab, i))
+            .collect();
+        crate::stack::arrange(&shown)
+            .into_iter()
+            .map(|p| (shown[p.index], p.prefix))
+            .collect()
+    }
+
+    pub fn visible_of(&self, tab: Tab) -> Vec<&Item> {
+        self.visible_rows_of(tab)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn sel_of(&self, tab: Tab) -> Option<&String> {
+        match tab {
+            Tab::Issues => self.sel_issue.as_ref(),
+            Tab::Prs => self.sel_pr.as_ref(),
+        }
+    }
+
+    fn set_sel(&mut self, tab: Tab, id: Option<String>) {
+        match tab {
+            Tab::Issues => self.sel_issue = id,
+            Tab::Prs => self.sel_pr = id,
+        }
+    }
+
+    /// The PR or issue the detail column and the actions refer to.
+    pub fn selected_item(&self) -> Option<Item> {
+        self.selected
+            .as_deref()
+            .and_then(|id| self.item_by_id(id))
+            .cloned()
+    }
+
+    /// The column whose selection everything else follows: the focused one, or for the detail
+    /// column the list it came from.
+    pub fn subject_pane(&self) -> Pane {
+        if self.pane == Pane::Detail {
+            self.last_list
+        } else {
+            self.pane
+        }
+    }
+
+    /// Selects an item in its own column.
+    #[cfg(test)]
+    pub fn select(&mut self, id: Option<String>) {
+        let kind = id
+            .as_deref()
+            .and_then(|i| self.item_by_id(i))
+            .map(|i| i.kind);
+        match (kind, id) {
+            (Some(kind), Some(id)) => {
+                let tab = tab_of(kind);
+                self.set_sel(tab, Some(id));
+                if matches!(self.pane, Pane::Issues | Pane::Prs) {
+                    self.pane = if tab == Tab::Issues {
+                        Pane::Issues
+                    } else {
+                        Pane::Prs
+                    };
+                    self.last_list = self.pane;
+                }
+            }
+            _ => {
+                let tab = self.tab;
+                self.set_sel(tab, None);
+            }
+        }
+        self.on_subject_changed();
+    }
+
+    pub fn move_in(&mut self, tab: Tab, delta: isize) {
+        let ids: Vec<String> = self.visible_of(tab).iter().map(|i| i.id.clone()).collect();
+        if ids.is_empty() {
+            self.set_sel(tab, None);
+            self.on_subject_changed();
+            return;
+        }
+        let cur = self
+            .sel_of(tab)
+            .and_then(|s| ids.iter().position(|i| i == s));
+        let next = match cur {
+            Some(c) => (c as isize + delta).clamp(0, ids.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.set_sel(tab, Some(ids[next].clone()));
+        self.on_subject_changed();
+    }
+
+    /// Keeps every column's selection on a row that exists, and the details on the right item.
+    pub fn ensure_selection(&mut self) {
+        self.ensure_selections();
+        self.on_subject_changed();
+    }
+
+    fn ensure_selections(&mut self) {
+        for tab in [Tab::Issues, Tab::Prs] {
+            let ids: Vec<String> = self.visible_of(tab).iter().map(|i| i.id.clone()).collect();
+            if !self.sel_of(tab).is_some_and(|s| ids.contains(s)) {
+                self.set_sel(tab, ids.first().cloned());
+            }
+        }
+        let ids = self.visible_agent_ids();
+        if !self.agent_sel.as_ref().is_some_and(|s| ids.contains(s)) {
+            self.agent_sel = ids.first().cloned();
+        }
+    }
+
+    /// Moves focus to a column, selecting its first row when it has none.
+    pub fn set_pane(&mut self, pane: Pane) {
+        if pane != Pane::Detail {
+            self.last_list = pane;
+            self.ensure_selections();
+        }
+        self.pane = pane;
+        self.on_subject_changed();
+    }
+
+    /// One column left or right in workflow order.
+    pub fn move_pane(&mut self, delta: isize) {
+        let at = self.pane.index() as isize;
+        let next = (at + delta).clamp(0, ORDER.len() as isize - 1) as usize;
+        self.set_pane(ORDER[next]);
+    }
+
+    /// `Tab`: the next of issues, agents, PRs; the detail column counts as the list it shows.
+    pub fn cycle_focus(&mut self, forward: bool) {
+        let lists = [Pane::Issues, Pane::Agents, Pane::Prs];
+        let at = lists
+            .iter()
+            .position(|p| *p == self.subject_pane())
+            .unwrap_or(0);
+        let next = (at + if forward { 1 } else { 2 }) % 3;
+        self.set_pane(lists[next]);
+    }
+
+    /// Re-aligns the other columns to what is selected and refreshes the detail subject.
+    pub fn on_subject_changed(&mut self) {
+        self.align();
+        self.refresh_subject();
+    }
+
+    /// Moves the other columns' selection onto the rows linked to what is selected.
+    pub fn align(&mut self) {
+        let subject = self.subject_pane();
+        let links = match subject {
+            Pane::Issues => self
+                .sel_issue
+                .as_deref()
+                .and_then(|id| self.item_by_id(id))
+                .map(|i| self.links_of_issue(i)),
+            Pane::Prs => self
+                .sel_pr
+                .as_deref()
+                .and_then(|id| self.item_by_id(id))
+                .map(|i| self.links_of_pr(i)),
+            Pane::Agents => self.selected_agent().map(|a| self.links_of_agent(a)),
+            Pane::Detail => None,
+        }
+        .unwrap_or_default();
+        let mut aligned = [true; 3];
+        if subject != Pane::Issues {
+            aligned[0] = !links.issues.is_empty();
+            if let Some(id) = links.issues.first() {
+                self.sel_issue = Some(id.clone());
+            }
+        }
+        if subject != Pane::Agents {
+            aligned[1] = !links.agents.is_empty();
+            if let Some(id) = links.agents.first() {
+                self.agent_sel = Some(id.clone());
+            }
+        }
+        if subject != Pane::Prs {
+            aligned[2] = !links.prs.is_empty();
+            if let Some(id) = links.prs.first() {
+                self.sel_pr = Some(id.clone());
+            }
+        }
+        self.aligned = aligned;
+        self.links = links;
+    }
+
+    fn refresh_subject(&mut self) {
+        let wanted: Option<Option<String>> = match self.pane {
+            Pane::Issues => Some(self.sel_issue.clone()),
+            Pane::Prs => Some(self.sel_pr.clone()),
+            Pane::Agents => Some(
+                self.links
+                    .prs
+                    .first()
+                    .or(self.links.issues.first())
+                    .cloned(),
+            ),
+            Pane::Detail => None,
+        };
+        if let Some(id) = wanted {
+            if id != self.selected {
+                self.detail_scroll = 0;
+            }
+            let found = id
+                .as_deref()
+                .and_then(|i| self.item_by_id(i))
+                .map(|i| (tab_of(i.kind), i.id.clone()));
+            if let Some((tab, item_id)) = found {
+                self.tab = tab;
+                self.fresh.remove(&item_id);
+            }
+            self.drop_ghost_unless(id.as_deref());
+            self.selected = id;
+        }
+        self.show_agent = match self.pane {
+            Pane::Agents => true,
+            Pane::Detail => self.show_agent,
+            _ => false,
+        };
+        self.ensure_detail();
+    }
+
+    // ----- links ---------------------------------------------------------------------------
+
+    /// Agents sorted for choosing one: waiting on you first, then the most recently active.
+    fn sorted_agents(&self, mut ids: Vec<&Agent>) -> Vec<String> {
+        ids.sort_by_key(|a| {
+            (
+                a.state != State::NeedsInput,
+                std::cmp::Reverse(a.activity()),
+            )
+        });
+        ids.into_iter().map(|a| a.id.clone()).collect()
+    }
+
+    /// The open PRs an agent started from, opened, or is working on the branch of.
+    fn prs_of_agent(&self, a: &Agent) -> Vec<&Item> {
+        self.prs
+            .iter()
+            .filter(|p| p.gone.is_none() && self.agent_matches(a, p))
+            .collect()
+    }
+
+    /// Issues a PR is linked to: the ones it closes and the one an agent working on it started from.
+    fn issues_of_pr(&self, pr: &Item) -> Vec<&Item> {
+        let mut out: Vec<&Item> = vec![];
+        for key in &pr.closes {
+            if let Some(i) = self
+                .issues
+                .iter()
+                .find(|i| i.gone.is_none() && &i.key() == key)
+            {
+                if !out.iter().any(|o| o.id == i.id) {
+                    out.push(i);
+                }
+            }
+        }
+        for a in self.agents.iter().filter(|a| !a.archived) {
+            if a.origin.is_pr || !self.agent_matches(a, pr) {
+                continue;
+            }
+            if let Some(i) = self.item_by_id(&a.origin.item_id) {
+                if i.kind == Kind::Issue && !out.iter().any(|o| o.id == i.id) {
+                    out.push(i);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn links_of_issue(&self, issue: &Item) -> Links {
+        let agents: Vec<&Agent> = self
+            .agents
+            .iter()
+            .filter(|a| !a.archived && self.agent_matches(a, issue))
+            .collect();
+        let mut prs: Vec<String> = self
+            .prs
+            .iter()
+            .filter(|p| p.gone.is_none() && p.closes.contains(&issue.key()))
+            .map(|p| p.id.clone())
+            .collect();
+        for a in &agents {
+            for p in self.prs_of_agent(a) {
+                if !prs.contains(&p.id) {
+                    prs.push(p.id.clone());
+                }
+            }
+        }
+        Links {
+            issues: vec![],
+            agents: self.sorted_agents(agents),
+            prs,
+        }
+    }
+
+    pub fn links_of_pr(&self, pr: &Item) -> Links {
+        let agents: Vec<&Agent> = self
+            .agents
+            .iter()
+            .filter(|a| !a.archived && self.agent_matches(a, pr))
+            .collect();
+        Links {
+            issues: self
+                .issues_of_pr(pr)
+                .into_iter()
+                .map(|i| i.id.clone())
+                .collect(),
+            agents: self.sorted_agents(agents),
+            prs: vec![],
+        }
+    }
+
+    pub fn links_of_agent(&self, a: &Agent) -> Links {
+        let prs = self.prs_of_agent(a);
+        let mut issues: Vec<String> = vec![];
+        if !a.origin.is_pr {
+            if let Some(i) = self.item_by_id(&a.origin.item_id) {
+                if i.gone.is_none() {
+                    issues.push(i.id.clone());
+                }
+            }
+        }
+        for p in &prs {
+            for i in self.issues_of_pr(p) {
+                if !issues.contains(&i.id) {
+                    issues.push(i.id.clone());
+                }
+            }
+        }
+        Links {
+            issues,
+            agents: vec![],
+            prs: prs.into_iter().map(|p| p.id.clone()).collect(),
+        }
+    }
+
+    /// Every row linked to the current selection, for marking them in the columns.
+    pub fn is_linked(&self, pane: Pane, id: &str) -> bool {
+        let list = match pane {
+            Pane::Issues => &self.links.issues,
+            Pane::Agents => &self.links.agents,
+            Pane::Prs => &self.links.prs,
+            Pane::Detail => return false,
+        };
+        list.iter().any(|l| l == id)
+    }
+
+    // ----- go to ---------------------------------------------------------------------------
+
+    pub fn open_goto(&mut self) {
+        self.mode = Mode::Goto(Box::default());
+    }
+
+    /// Search results across issues, agents and PRs; with no query, what is linked to the
+    /// selection.
+    pub fn goto_rows(&self, input: &str) -> Vec<GotoRow> {
+        let words: Vec<String> = input
+            .to_lowercase()
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        let mut rows: Vec<GotoRow> = vec![];
+        let linked = |pane: Pane, id: &str| self.is_linked(pane, id);
+        let item_row = |pane: Pane, i: &Item| GotoRow {
+            pane,
+            id: i.id.clone(),
+            title: format!("{}#{} {}", i.repo, i.number, i.title.replace('\n', " ")),
+            note: format!("{} · {}", i.author, i.gone.clone().unwrap_or_default()),
+            linked: linked(pane, &i.id),
+        };
+        for (pane, items) in [(Pane::Issues, &self.issues), (Pane::Prs, &self.prs)] {
+            for i in items {
+                let labels: Vec<&str> = i.labels.iter().map(|l| l.name.as_str()).collect();
+                let hay = format!(
+                    "{} {} {} #{} {} {}",
+                    i.title,
+                    i.repo_full,
+                    i.author,
+                    i.number,
+                    i.key(),
+                    labels.join(" ")
+                )
+                .to_lowercase();
+                if words.iter().all(|w| hay.contains(w.as_str()))
+                    && (!words.is_empty() || linked(pane, &i.id))
+                {
+                    rows.push(item_row(pane, i));
+                }
+            }
+        }
+        for a in self.agents.iter().filter(|a| !a.archived) {
+            let hay = format!(
+                "{} {} {} {} {}",
+                a.headline(),
+                a.prompt,
+                a.report.as_deref().unwrap_or(""),
+                a.origin.label(),
+                a.backend
+            )
+            .to_lowercase();
+            if words.iter().all(|w| hay.contains(w.as_str()))
+                && (!words.is_empty() || linked(Pane::Agents, &a.id))
+            {
+                rows.push(GotoRow {
+                    pane: Pane::Agents,
+                    id: a.id.clone(),
+                    title: format!("{} {}", a.backend, crate::ui::truncate(&a.headline(), 90)),
+                    note: a.origin.label(),
+                    linked: linked(Pane::Agents, &a.id),
+                });
+            }
+        }
+        rows.sort_by_key(|r| !r.linked);
+        rows.truncate(60);
+        rows
+    }
+
+    /// Focuses a row in its column, clearing that column's filter if it would hide it.
+    pub fn jump_to(&mut self, pane: Pane, id: &str) {
+        match pane {
+            Pane::Issues | Pane::Prs => {
+                let tab = if pane == Pane::Issues {
+                    Tab::Issues
+                } else {
+                    Tab::Prs
+                };
+                if !self.visible_of(tab).iter().any(|i| i.id == id) {
+                    self.filters[tab_idx(tab)].clear();
+                }
+                self.set_sel(tab, Some(id.to_string()));
+            }
+            Pane::Agents => {
+                if !self.visible_agent_ids().iter().any(|a| a == id) {
+                    self.agent_filter.clear();
+                }
+                self.agent_sel = Some(id.to_string());
+            }
+            Pane::Detail => return,
+        }
+        self.set_pane(pane);
+    }
+
+    pub fn on_key_goto(&mut self, k: KeyEvent) {
+        let Mode::Goto(mut g) = std::mem::replace(&mut self.mode, Mode::Normal) else {
+            return;
+        };
+        let rows = self.goto_rows(&g.input);
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                if let Some(r) = rows.get(g.sel) {
+                    let (pane, id) = (r.pane, r.id.clone());
+                    self.jump_to(pane, &id);
+                }
+                return;
+            }
+            KeyCode::Down | KeyCode::Tab => g.sel = (g.sel + 1).min(rows.len().saturating_sub(1)),
+            KeyCode::Up | KeyCode::BackTab => g.sel = g.sel.saturating_sub(1),
+            KeyCode::Backspace => {
+                g.input.pop();
+                g.sel = 0;
+            }
+            KeyCode::Char(c) => {
+                g.input.push(c);
+                g.sel = 0;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Goto(g);
+    }
+}

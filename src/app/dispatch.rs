@@ -1,6 +1,6 @@
 //! Agents inside the app: the inbox, cross-navigation with PRs and issues, and dispatch.
 
-use super::{App, Mode, Msg, Pane, Tab, CLAUDE_REFRESH_AT};
+use super::{App, Mode, Msg, Pane, CLAUDE_REFRESH_AT};
 use crate::agents::{self, Agent, Group, Origin, State};
 use crate::gh::{Item, Kind};
 use crate::runner;
@@ -68,30 +68,44 @@ impl App {
             .find(|i| i.id == id)
     }
 
-    /// The PR or issue to show for an agent: its own PR, or for an issue run the first PR it
-    /// opened, else the issue.
-    pub fn agent_item(&self, a: &Agent) -> Option<&Item> {
-        if a.origin.is_pr {
-            return self.item_by_id(&a.origin.item_id);
+    /// Whether the agent started from, opened, or is working on the branch of this PR, or started
+    /// from this issue or from a PR that closes it.
+    pub fn agent_matches(&self, a: &Agent, item: &Item) -> bool {
+        match item.kind {
+            Kind::Issue => {
+                a.origin.item_id == item.id
+                    || a.refs.contains(&item.key())
+                    || self.prs.iter().any(|p| {
+                        p.gone.is_none()
+                            && p.closes.contains(&item.key())
+                            && self.agent_matches(a, p)
+                    })
+            }
+            Kind::Pr => {
+                a.touches(&item.id, &item.url)
+                    || a.refs.contains(&item.key())
+                    || (a.external
+                        && !a.origin.repo_full.is_empty()
+                        && a.origin.repo_full == item.repo_full
+                        && !item.head.is_empty()
+                        && a.branch.as_deref() == Some(item.head.as_str()))
+                    || (!a.origin.is_pr
+                        && !a.origin.item_id.is_empty()
+                        && self
+                            .item_by_id(&a.origin.item_id)
+                            .is_some_and(|i| item.closes.contains(&i.key())))
+            }
         }
-        if let Some(pr) = self
-            .prs
-            .iter()
-            .find(|p| p.gone.is_none() && self.agent_matches(a, p))
-        {
-            return Some(pr);
-        }
-        self.item_by_id(&a.origin.item_id)
     }
 
-    /// Whether the agent started from, opened, or is working on the branch of this item.
-    pub fn agent_matches(&self, a: &Agent, item: &Item) -> bool {
-        a.touches(&item.id, &item.url)
-            || (a.external
-                && !a.origin.repo_full.is_empty()
-                && a.origin.repo_full == item.repo_full
-                && !item.head.is_empty()
-                && a.branch.as_deref() == Some(item.head.as_str()))
+    /// The PR (else issue) an agent is about, for actions taken from the agents column.
+    pub fn agent_primary_item(&self, a: &Agent) -> Option<&Item> {
+        let links = self.links_of_agent(a);
+        links
+            .prs
+            .first()
+            .or(links.issues.first())
+            .and_then(|id| self.item_by_id(id))
     }
 
     fn agent_has_open_pr(&self, a: &Agent) -> bool {
@@ -157,9 +171,10 @@ impl App {
             return true;
         }
         let hay = format!(
-            "{} {} {} {}",
+            "{} {} {} {} {}",
             a.headline(),
             a.prompt,
+            a.report.as_deref().unwrap_or(""),
             a.origin.label(),
             a.backend
         )
@@ -199,7 +214,7 @@ impl App {
         let ids = self.visible_agent_ids();
         if !self.agent_sel.as_ref().is_some_and(|s| ids.contains(s)) {
             self.agent_sel = ids.first().cloned();
-            self.follow_agent();
+            self.on_subject_changed();
         }
     }
 
@@ -207,6 +222,7 @@ impl App {
         let ids = self.visible_agent_ids();
         if ids.is_empty() {
             self.agent_sel = None;
+            self.on_subject_changed();
             return;
         }
         let cur = self
@@ -218,62 +234,12 @@ impl App {
             None => 0,
         };
         self.agent_sel = Some(ids[next].clone());
-        self.follow_agent();
+        self.on_subject_changed();
     }
 
     pub fn select_agent(&mut self, id: String) {
         self.agent_sel = Some(id);
-        self.follow_agent();
-    }
-
-    /// Moves the PR and issue pane to the selected agent's item, so both always show the same work.
-    pub fn follow_agent(&mut self) {
-        let Some(item) = self
-            .selected_agent()
-            .and_then(|a| self.agent_item(a))
-            .cloned()
-        else {
-            if self.selected_agent().is_some() {
-                self.card = true;
-                self.detail_scroll = 0;
-            }
-            return;
-        };
-        self.tab = match item.kind {
-            Kind::Pr => Tab::Prs,
-            Kind::Issue => Tab::Issues,
-        };
-        self.select(Some(item.id));
-    }
-
-    /// `g`: from an agent to its PR or issue, from a PR or issue to its agent.
-    pub fn go_linked(&mut self) {
-        if self.pane == Pane::Agents {
-            self.follow_agent();
-            self.pane = Pane::List;
-            self.open_detail();
-            return;
-        }
-        let Some(item) = self.selected_item() else {
-            return;
-        };
-        let agents = self.agents_for(&item);
-        let pick = agents
-            .iter()
-            .find(|a| a.state == State::NeedsInput)
-            .or_else(|| agents.iter().find(|a| a.is_running()))
-            .or_else(|| agents.first())
-            .map(|a| a.id.clone());
-        match pick {
-            Some(id) => {
-                self.pane = Pane::Agents;
-                self.agent_sel = Some(id);
-            }
-            None => self.set_status(
-                "no agent has worked on this yet: press n to start one",
-                true,
-            ),
-        }
+        self.set_pane(Pane::Agents);
     }
 
     /// `p`: the next agent that needs input, wrapping around.
@@ -294,7 +260,6 @@ impl App {
             .as_ref()
             .and_then(|s| waiting.iter().position(|w| w == s))
             .map_or(0, |p| (p + 1) % waiting.len());
-        self.pane = Pane::Agents;
         self.select_agent(waiting[at].clone());
     }
 
@@ -304,7 +269,7 @@ impl App {
         if self.pane == Pane::Agents {
             let a = self.selected_agent()?;
             self.item_by_id(&a.origin.item_id)
-                .or_else(|| self.agent_item(a))
+                .or_else(|| self.agent_primary_item(a))
                 .cloned()
         } else {
             self.selected_item()
@@ -894,7 +859,7 @@ impl App {
         self.persist(&id);
         let ids = self.visible_agent_ids();
         self.agent_sel = ids.get(pos.min(ids.len().saturating_sub(1))).cloned();
-        self.follow_agent();
+        self.on_subject_changed();
     }
 
     pub fn stop_agent(&mut self, id: &str) {

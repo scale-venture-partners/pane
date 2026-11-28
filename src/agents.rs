@@ -99,6 +99,9 @@ pub struct Agent {
     /// A run that only hands a message to another session; it is hidden once it succeeds.
     #[serde(default)]
     pub transient: bool,
+    /// Pull requests and issues the agent's own text refers to, as `owner/name#N`.
+    #[serde(default)]
+    pub refs: Vec<String>,
 }
 
 /// Where an agent sits in the inbox, most urgent first.
@@ -171,6 +174,7 @@ impl Agent {
             thread: vec![],
             session: None,
             transient: false,
+            refs: vec![],
         }
     }
 

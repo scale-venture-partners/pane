@@ -60,6 +60,7 @@ fn item(kind: Kind, s: Spec) -> Item {
         comments: 0,
         default_branch: "main".into(),
         rabbit: None,
+        closes: vec![],
         head: if kind == Kind::Pr && s.number == 482 {
             "mira/upload-rate-limit".to_string()
         } else if kind == Kind::Pr {
@@ -489,6 +490,16 @@ pub fn snapshot() -> Snapshot {
     for (number, count) in [(475, 4), (470, 2), (1211, 7), (94, 1), (88, 3), (305, 12)] {
         if let Some(i) = issues.iter_mut().find(|i| i.number == number) {
             i.comments = count;
+        }
+    }
+    // PRs that close demo issues, so the issue, agent and PR columns link up.
+    for (pr, closes) in [
+        (479, "acme/lumen-api#475"),
+        (96, "acme/harbor#94"),
+        (1207, "acme/lumen-web#1211"),
+    ] {
+        if let Some(p) = prs.iter_mut().find(|p| p.number == pr) {
+            p.closes.push(closes.to_string());
         }
     }
     Snapshot {

@@ -1,18 +1,21 @@
 use crate::agents::{self, Agent, State};
-use crate::app::{App, Mode, Pane, Tab};
+use crate::app::{nav, App, Mode, Pane, Tab};
 use crate::detail::{self, state_mark, DetailView};
 use crate::gh::{Ci, Item, Kind, Label};
 use chrono::Utc;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 pub(crate) const DIM: Color = Color::Indexed(245);
 const SEL_BG: Color = Color::Indexed(238);
-/// Below this terminal width the three columns do not fit and only the focused one is shown.
-const THREE_MIN: u16 = 90;
+/// From this terminal width all four columns are drawn.
+const ALL_COLUMNS_MIN: u16 = 150;
+/// From here to `ALL_COLUMNS_MIN` the focused column and the details are drawn; below it only
+/// the focused column.
+const PAIR_MIN: u16 = 90;
 const LABEL_MAX: usize = 16;
 /// CodeRabbit's orange.
 pub(crate) const RABBIT: Color = Color::Indexed(208);
@@ -226,63 +229,49 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Constraint::Length(1),
     ])
     .areas(area);
-    let three = area.width >= THREE_MIN;
-    app.agents_column = three;
-    app.wide = three;
     app.body_area = body;
+    app.all_columns = area.width >= ALL_COLUMNS_MIN;
+    app.agent_area = Rect::default();
+    app.detail_area = Rect::default();
+    app.divs = [Rect::default(); 3];
+    for l in &mut app.lists {
+        l.area = Rect::default();
+    }
     draw_header(f, app, header);
 
     let first_load = app.last_ok.is_none() && app.prs.is_empty() && app.issues.is_empty();
     if first_load {
-        app.main_area = body;
-        app.div_agents = Rect::default();
-        app.div_list = Rect::default();
-        draw_list(f, app, body);
-    } else if three {
+        draw_items(f, app, body, Tab::Prs);
+    } else if app.all_columns {
         let total = body.width;
-        let aw = app
-            .agents_width
-            .unwrap_or((total * 26 / 100).clamp(30, 56))
-            .clamp(24, (total * 6 / 10).max(24));
-        let rest = total - aw;
-        let lw = (rest * app.list_pct / 100).clamp(24, rest.saturating_sub(30).max(24));
-        let [left, mid, right] = Layout::horizontal([
-            Constraint::Length(aw),
-            Constraint::Length(lw),
-            Constraint::Min(0),
-        ])
-        .areas(body);
-        app.main_area = Rect {
-            x: mid.x,
-            width: mid.width + right.width,
-            ..mid
-        };
-        app.div_agents = Rect {
-            x: left.right().saturating_sub(1),
-            width: 2,
-            ..left
-        };
-        app.div_list = Rect {
-            x: mid.right().saturating_sub(1),
-            width: 2,
-            ..mid
-        };
-        draw_agents(f, app, left);
-        draw_list(f, app, mid);
-        if app.card && app.selected_agent().is_some() {
-            draw_agent_card(f, app, right);
-        } else {
-            draw_detail(f, app, right);
+        let mut widths = [0u16; 4];
+        let mut used = 0;
+        for (i, w) in widths.iter_mut().enumerate().take(3) {
+            *w = (total * app.weights[i] / 100).max(14);
+            used += *w;
         }
+        widths[3] = total.saturating_sub(used).max(14);
+        let cols = Layout::horizontal(widths.map(Constraint::Length)).split(body);
+        for (i, d) in app.divs.iter_mut().enumerate() {
+            *d = Rect {
+                x: cols[i].right().saturating_sub(1),
+                width: 2,
+                ..cols[i]
+            };
+        }
+        for (i, pane) in nav::ORDER.into_iter().enumerate() {
+            draw_pane(f, app, cols[i], pane);
+        }
+    } else if area.width >= PAIR_MIN {
+        let shown = app.subject_pane();
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .areas(body);
+        draw_pane(f, app, left, shown);
+        draw_pane(f, app, right, Pane::Detail);
     } else {
-        app.main_area = body;
-        app.div_agents = Rect::default();
-        app.div_list = Rect::default();
-        match app.pane {
-            Pane::Agents => draw_agents(f, app, body),
-            Pane::List => draw_list(f, app, body),
-            Pane::Detail => draw_detail(f, app, body),
-        }
+        let shown = app.pane;
+        draw_pane(f, app, body, shown);
     }
     draw_footer(f, app, footer);
     if matches!(app.mode, Mode::Help) {
@@ -291,7 +280,49 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if matches!(app.mode, Mode::Compose(_)) {
         draw_compose(f, app, area);
     }
+    if matches!(app.mode, Mode::Goto(_)) {
+        draw_goto(f, app, area);
+    }
 }
+
+fn draw_pane(f: &mut Frame, app: &mut App, area: Rect, pane: Pane) {
+    match pane {
+        Pane::Issues => draw_items(f, app, area, Tab::Issues),
+        Pane::Prs => draw_items(f, app, area, Tab::Prs),
+        Pane::Agents => draw_agents(f, app, area),
+        Pane::Detail => draw_detail(f, app, area),
+    }
+}
+
+/// The border of a column: bright with focus, normal when it shows something linked to the
+/// selection, dim otherwise.
+fn column_border(app: &App, pane: Pane) -> Color {
+    if app.pane == pane {
+        Color::Yellow
+    } else {
+        DIM
+    }
+}
+
+/// How the selected row of a column looks: strong when it has focus, plain when it is the row
+/// linked to what is selected elsewhere, none when nothing in the column is linked.
+fn selection_style(app: &App, pane: Pane) -> Style {
+    let col = match pane {
+        Pane::Issues => 0,
+        Pane::Agents => 1,
+        _ => 2,
+    };
+    if app.pane == pane || (app.pane == Pane::Detail && app.last_list == pane) {
+        Style::new().bg(SEL_BG).bold()
+    } else if app.aligned[col] {
+        Style::new().bg(SEL_BG)
+    } else {
+        Style::new()
+    }
+}
+
+/// Rows linked to the selection get a faint background so a whole chain reads across columns.
+const LINK_BG: Color = Color::Indexed(235);
 
 /// The prompt editor: a centered window with the backend chips, the wrapped text and key hints.
 fn draw_compose(f: &mut Frame, app: &mut App, area: Rect) {
@@ -468,12 +499,15 @@ fn agent_row(a: &Agent, spinner: &str, now: u64, width: usize) -> Line<'static> 
 fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(if app.pane == Pane::Agents {
-            Color::Yellow
-        } else {
-            DIM
-        })
-        .title(Line::styled(" Agents ", Style::new().bold()));
+        .border_style(column_border(app, Pane::Agents))
+        .title(Line::styled(
+            if app.attention_count() > 0 {
+                format!(" Agents {} ?{} ", app.agent_count(), app.attention_count())
+            } else {
+                format!(" Agents {} ", app.agent_count())
+            },
+            Style::new().bold(),
+        ));
     let inner = block.inner(area);
     app.agent_area = inner;
     let (now, spinner) = (agents::now_secs(), app.spinner());
@@ -501,12 +535,11 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
             if app.agent_sel.as_deref() == Some(a.id.as_str()) {
                 sel_row = Some(rows.len());
             }
-            rows.push(ListItem::new(agent_row(
-                a,
-                spinner,
-                now,
-                inner.width as usize,
-            )));
+            let mut item = ListItem::new(agent_row(a, spinner, now, inner.width as usize));
+            if app.is_linked(Pane::Agents, &a.id) {
+                item = item.style(Style::new().bg(LINK_BG));
+            }
+            rows.push(item);
             ids.push(Some(a.id.clone()));
         }
     }
@@ -530,39 +563,72 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
     app.agent_state.select(sel_row);
     let list = List::new(rows)
         .block(block)
-        .highlight_style(if app.pane == Pane::Agents {
-            Style::new().bg(SEL_BG).bold()
-        } else {
-            Style::new().bg(SEL_BG)
-        });
+        .highlight_style(selection_style(app, Pane::Agents));
     f.render_stateful_widget(list, area, &mut app.agent_state);
 }
 
-/// The selected agent on its own, for an agent whose PR or issue is not in the list.
-fn draw_agent_card(f: &mut Frame, app: &mut App, area: Rect) {
+/// What an item or agent is linked to, as lines at the top of its details.
+fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let l = &app.links;
+    if l.issues.is_empty() && l.agents.is_empty() && l.prs.is_empty() {
+        return vec![];
+    }
+    let (now, spinner) = (agents::now_secs(), app.spinner());
+    let label = |s: &str| Span::styled(format!(" {s:<6}"), DIM);
+    let mut out = vec![detail::section("Linked", vec![], width)];
+    for id in &l.issues {
+        if let Some(i) = app.item_by_id(id) {
+            out.push(Line::from(vec![
+                label("Issue"),
+                Span::styled(format!("{}#{} ", i.repo, i.number), Color::Blue),
+                Span::raw(truncate(&one_line(&i.title, 200), width.saturating_sub(18))),
+            ]));
+        }
+    }
+    for id in &l.agents {
+        if let Some(a) = app.agents.iter().find(|a| &a.id == id) {
+            let (glyph, color) = state_mark(a, spinner);
+            out.push(Line::from(vec![
+                label("Agent"),
+                Span::styled(format!("{glyph} "), color),
+                Span::styled(format!("{} ", backend_tag(&a.backend)), DIM),
+                Span::raw(truncate(&a.headline(), width.saturating_sub(20))),
+                Span::styled(format!("  {}", short_age(a.age_secs(now))), DIM),
+            ]));
+        }
+    }
+    for id in &l.prs {
+        if let Some(p) = app.item_by_id(id) {
+            out.push(Line::from(vec![
+                label("PR"),
+                ci_span(p.ci),
+                Span::styled(format!(" {}#{} ", p.repo, p.number), Color::Blue),
+                Span::raw(truncate(&one_line(&p.title, 200), width.saturating_sub(22))),
+            ]));
+        }
+    }
+    out.push(Line::raw(""));
+    out
+}
+
+/// The details of the selected agent: where it is linked, then its report or conversation.
+fn draw_agent_page(f: &mut Frame, app: &mut App, area: Rect) {
+    let border = column_border(app, Pane::Detail);
+    let title = app
+        .selected_agent()
+        .map(|a| format!(" Agent · {} ", a.backend))
+        .unwrap_or_else(|| " Agent ".into());
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(if app.pane == Pane::List {
-            DIM
-        } else {
-            Color::Yellow
-        })
-        .title(Line::styled(" Agent ", Style::new().bold()));
+        .border_style(border)
+        .title(Line::styled(title, Style::new().bold()));
     let inner = block.inner(area);
     app.detail_area = area;
     f.render_widget(block, area);
     let Some(a) = app.selected_agent() else {
         return;
     };
-    let note = if a.origin.number > 0 {
-        format!(
-            "{}#{} is not in the list (closed, or hidden by a filter)",
-            a.origin.repo, a.origin.number
-        )
-    } else {
-        "not attached to a PR or issue".to_string()
-    };
-    let mut lines = vec![Line::styled(note, DIM), Line::raw("")];
+    let mut lines = linked_lines(app, inner.width as usize);
     lines.extend(detail::agent_section(
         a,
         app.spinner(),
@@ -576,48 +642,7 @@ fn draw_agent_card(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
-    let open = |v: &[Item]| v.iter().filter(|i| i.gone.is_none()).count();
-    let attention = app.attention_count();
-    let agents_label = if attention > 0 {
-        format!("Agents {} ?{attention}", app.agent_count())
-    } else {
-        format!("Agents {}", app.agent_count())
-    };
-    let tabs = [
-        (
-            app.pane != Pane::Agents && app.tab == Tab::Prs,
-            format!("PRs {}", open(&app.prs)),
-            false,
-        ),
-        (
-            app.pane != Pane::Agents && app.tab == Tab::Issues,
-            format!("Issues {}", open(&app.issues)),
-            false,
-        ),
-        (app.pane == Pane::Agents, agents_label, attention > 0),
-    ];
-    let mut spans = vec![Span::raw(" ")];
-    let mut x = area.x + 1;
-    for (n, (active, text, alert)) in tabs.iter().enumerate() {
-        let label = format!(" {text} ");
-        let w = label.chars().count() as u16;
-        app.tab_areas[n] = Rect {
-            x,
-            y: area.y,
-            width: w,
-            height: 1,
-        };
-        let style = if *active {
-            Style::new().bold().fg(Color::Black).bg(Color::Yellow)
-        } else if *alert {
-            Style::new().fg(Color::Yellow)
-        } else {
-            Style::new().fg(DIM)
-        };
-        spans.push(Span::styled(label, style));
-        spans.push(Span::raw(" "));
-        x += w + 1;
-    }
+    let mut spans = vec![Span::styled(" pane ", Style::new().bold())];
     if app.mine {
         spans.push(Span::styled("mine ", Color::Cyan));
     }
@@ -627,7 +652,6 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
             Color::Cyan,
         ));
     }
-
     let mut right = vec![];
     let running = app.running_count();
     if running > 0 {
@@ -660,16 +684,25 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
+    let (pane, name, idx) = match tab {
+        Tab::Issues => (Pane::Issues, "Issues", 0),
+        Tab::Prs => (Pane::Prs, "PRs", 1),
+    };
+    let open = app
+        .items_of(tab)
+        .iter()
+        .filter(|i| i.gone.is_none())
+        .count();
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(if app.pane == Pane::List {
-            Color::Yellow
-        } else {
-            DIM
-        });
+        .border_style(column_border(app, pane))
+        .title(Line::styled(
+            format!(" {name} {open} "),
+            Style::new().bold(),
+        ));
     let inner = block.inner(area);
-    app.list_area = inner;
+    app.lists[idx].area = inner;
     let width = inner.width as usize;
     let show_author = width >= 60;
 
@@ -677,7 +710,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let mut sel_row = None;
     let mut sel_group_head = false;
     let mut last_repo = String::new();
-    let tree = app.visible_rows();
+    let tree = app.visible_rows_of(tab);
     let visible: Vec<&Item> = tree.iter().map(|(i, _)| *i).collect();
     let mut group_counts: std::collections::HashMap<&str, usize> = Default::default();
     for i in &visible {
@@ -686,6 +719,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         }
         group_counts.entry(i.repo_full.as_str()).or_default();
     }
+    let sel = app.sel_of(tab).cloned();
     for (i, prefix) in &tree {
         if i.repo_full != last_repo {
             last_repo = i.repo_full.clone();
@@ -699,29 +733,27 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
             rows.push(ListItem::new(head));
             ids.push(None);
         }
-        if app.selected.as_deref() == Some(i.id.as_str()) {
+        if sel.as_deref() == Some(i.id.as_str()) {
             sel_row = Some(rows.len());
             sel_group_head = ids.last().is_some_and(|id| id.is_none());
         }
         let fresh = app.fresh.contains(&i.id);
         let busy = app.agent_badge(i);
-        rows.push(ListItem::new(item_line(
-            i,
-            fresh,
-            width,
-            show_author,
-            busy,
-            prefix,
-        )));
+        let line = item_line(i, fresh, width, show_author, busy, prefix);
+        let mut item = ListItem::new(line);
+        if app.is_linked(pane, &i.id) {
+            item = item.style(Style::new().bg(LINK_BG));
+        }
+        rows.push(item);
         ids.push(Some(i.id.clone()));
     }
-    app.row_ids = ids;
-    app.list_state.select(sel_row);
+    app.lists[idx].row_ids = ids;
+    app.lists[idx].state.select(sel_row);
     // Keep a group's header in view when its first row is selected.
     if let (Some(sel), true) = (sel_row, sel_group_head) {
         let head = sel - 1;
-        if app.list_state.offset() > head {
-            *app.list_state.offset_mut() = head;
+        if app.lists[idx].state.offset() > head {
+            *app.lists[idx].state.offset_mut() = head;
         }
     }
 
@@ -741,8 +773,109 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let list = List::new(rows)
         .block(block)
-        .highlight_style(Style::new().bg(SEL_BG).bold());
-    f.render_stateful_widget(list, area, &mut app.list_state);
+        .highlight_style(selection_style(app, pane));
+    f.render_stateful_widget(list, area, &mut app.lists[idx].state);
+}
+
+/// The go-to search window: a query line and the matching issues, agents and PRs.
+fn draw_goto(f: &mut Frame, app: &mut App, area: Rect) {
+    let Mode::Goto(g) = &app.mode else {
+        return;
+    };
+    let (input, sel) = (g.input.clone(), g.sel);
+    let rows = app.goto_rows(&input);
+    let w = area.width.saturating_sub(4).clamp(30, 100);
+    let h = (area.height * 6 / 10)
+        .clamp(8, area.height.saturating_sub(2).max(8))
+        .min(area.height);
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w.min(area.width),
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Color::Yellow)
+        .title(Line::styled(
+            " go to ",
+            Style::new().bold().fg(Color::Yellow),
+        ));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    if inner.height < 3 {
+        return;
+    }
+    let hint = if input.is_empty() {
+        "   linked to the selection · type to search issues, agents and PRs"
+    } else {
+        ""
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" › ", Style::new().bold().fg(Color::Yellow)),
+            Span::raw(input.clone()),
+            Span::styled("█", DIM),
+            Span::styled(hint, DIM),
+        ])),
+        Rect { height: 1, ..inner },
+    );
+    let list_area = Rect {
+        y: inner.y + 2,
+        height: inner.height.saturating_sub(3),
+        ..inner
+    };
+    let width = list_area.width as usize;
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|r| {
+            let (tag, color) = match r.pane {
+                Pane::Issues => ("issue", Color::Green),
+                Pane::Agents => ("agent", Color::Magenta),
+                _ => ("pr   ", Color::Blue),
+            };
+            let note = r.note.clone();
+            let room = width.saturating_sub(12 + note.chars().count());
+            Line::from(vec![
+                Span::styled(if r.linked { " ◆ " } else { "   " }, Color::Cyan),
+                Span::styled(format!("{tag} "), color),
+                Span::raw(truncate(&r.title, room)),
+                Span::styled(format!("  {note}"), DIM),
+            ])
+            .into()
+        })
+        .collect();
+    let mut state = ListState::default();
+    if !rows.is_empty() {
+        state.select(Some(sel.min(rows.len() - 1)));
+    }
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(if input.is_empty() {
+                "nothing is linked to the selection yet: type to search"
+            } else {
+                "no matches"
+            })
+            .style(Style::new().fg(DIM)),
+            list_area,
+        );
+    } else {
+        f.render_stateful_widget(
+            List::new(items).highlight_style(Style::new().bg(SEL_BG).bold()),
+            list_area,
+            &mut state,
+        );
+    }
+    f.render_widget(
+        Paragraph::new(" enter go · ↑↓ choose · esc cancel · ◆ linked to the selection")
+            .style(Style::new().fg(DIM)),
+        Rect {
+            y: inner.y + inner.height - 1,
+            height: 1,
+            ..inner
+        },
+    );
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -837,11 +970,11 @@ fn rows_before(lines: &[Line<'static>], upto: usize, width: u16) -> u16 {
 }
 
 fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
-    let border = if app.pane == Pane::Detail {
-        Color::Yellow
-    } else {
-        DIM
-    };
+    if app.show_agent {
+        draw_agent_page(f, app, area);
+        return;
+    }
+    let border = column_border(app, Pane::Detail);
     let Some(item) = app.selected_item() else {
         f.render_widget(
             Block::bordered()
@@ -874,11 +1007,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
             diff,
             err,
             inner.width as usize,
-            detail::AgentsView {
-                list: &app.agents_for(&item),
-                spinner: app.spinner(),
-                now: agents::now_secs(),
-            },
+            linked_lines(app, inner.width as usize),
             if item.gone.is_none() {
                 app.merge_block_reason(&item)
             } else {
@@ -966,6 +1095,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled("   enter keep · esc clear", DIM),
         ]),
         Mode::Compose(_) => Line::styled(" writing an agent prompt", DIM),
+        Mode::Goto(_) => Line::styled(" go to: issues, agents and PRs", DIM),
         Mode::StopAgent(id) => {
             let what = app
                 .agents
@@ -1017,15 +1147,23 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 if s.error { Color::Red } else { Color::Green },
             ),
             None => {
-                let mut p = vec![("←→", "pane"), ("o", "browser")];
-                match app.pane {
+                let mut p = vec![("←→", "column"), ("g", "go to"), ("o", "browser")];
+                let has_agent = app
+                    .selected_item()
+                    .is_some_and(|i| !app.agents_for(&i).is_empty());
+                let talk = if has_agent {
+                    "message agent"
+                } else {
+                    "new agent"
+                };
+                match app.subject_pane() {
                     Pane::Agents => {
-                        let talk = match app.selected_agent() {
+                        let verb = match app.selected_agent() {
                             Some(a) if a.is_running() => "(running)",
                             Some(a) if a.state == State::NeedsInput => "answer",
                             _ => "message",
                         };
-                        p.extend([("↑↓", "move"), ("enter", talk), ("→", "its PR")]);
+                        p.extend([("↑↓", "move"), ("enter", verb)]);
                         match app.selected_agent().map(|a| a.is_running()) {
                             Some(true) => p.push(("x", "stop")),
                             Some(false) => p.push(("x", "dismiss")),
@@ -1033,34 +1171,22 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                         }
                         p.extend([("n", "new"), ("p", "pending"), ("/", "filter")]);
                     }
-                    Pane::List => {
-                        let has_agent = app
-                            .selected_item()
-                            .is_some_and(|i| !app.agents_for(&i).is_empty());
-                        p.extend([
-                            ("↑↓", "move"),
-                            (
-                                "enter",
-                                if has_agent {
-                                    "message agent"
-                                } else {
-                                    "new agent"
-                                },
-                            ),
-                            ("tab", "next list"),
-                            ("/", "filter"),
-                            ("i", "mine"),
-                        ]);
-                        if has_agent {
-                            p.push(("g", "agents"));
-                        }
-                    }
-                    Pane::Detail => {
-                        p.extend([("↑↓", "scroll"), ("enter", "agent"), ("←", "back")]);
-                        if app.tab == Tab::Prs {
-                            p.extend([("d", "diff"), ("]", "next file")]);
-                        }
-                    }
+                    _ => p.extend([
+                        (
+                            "↑↓",
+                            if app.pane == Pane::Detail {
+                                "scroll"
+                            } else {
+                                "move"
+                            },
+                        ),
+                        ("enter", talk),
+                        ("tab", "next column"),
+                        ("/", "filter"),
+                    ]),
+                }
+                if app.pane == Pane::Detail && app.tab == Tab::Prs && !app.show_agent {
+                    p.extend([("d", "diff"), ("]", "next file")]);
                 }
                 p.push(("<>", "resize"));
                 if app.tab == Tab::Prs {
@@ -1106,9 +1232,9 @@ fn reserve_for_status(width: u16, right: &[Span]) -> usize {
 /// Keeps as many hints as fit in `budget` columns, dropping the least important first.
 /// Importance runs: help, open, move, answer, repair, coderabbit, approve, merge, agent, then the rest.
 fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &'a str)> {
-    const ORDER: [&str; 21] = [
-        "?", "enter", "←→", "↑↓", "→", "tab", "r", "t", "a", "m", "n", "g", "w", "x", "c", "p",
-        "/", "d", "]", "<>", "←",
+    const ORDER: [&str; 20] = [
+        "?", "enter", "←→", "↑↓", "g", "tab", "r", "t", "a", "m", "n", "w", "x", "c", "p", "/",
+        "d", "]", "<>", "o",
     ];
     let rank = |k: &str| ORDER.iter().position(|o| *o == k).unwrap_or(ORDER.len());
     let mut by_rank: Vec<usize> = (0..pairs.len()).collect();
@@ -1211,34 +1337,32 @@ pub fn short_duration(secs: u64) -> String {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let rows = [
-        ("↑↓ j k", "move selection"),
+        ("← →  h l", "move between issues, agents, PRs, details"),
+        ("↑↓ j k", "move in a column; scroll in the details"),
         ("home end", "first / last"),
-        ("← →  h l", "move between agents, list and details"),
-        ("enter", "talk: message the agent (or start one)"),
-        ("s", "message the agent on this row or PR"),
-        ("→  l", "agent: its PR; list: details"),
-        ("esc", "clear filter / back to the list"),
-        ("space b", "scroll details (page)"),
+        ("enter", "talk: message the agent here, or start one"),
+        ("g", "go to: search issues, agents and PRs"),
+        ("tab", "next of issues / agents / PRs (shift: back)"),
+        ("1 2 3", "jump to issues / agents / PRs"),
+        ("/", "filter the focused column"),
+        ("esc", "clear the filter / back to the list"),
+        ("space b", "scroll the details (page)"),
         ("< >  , .", "shrink / grow the focused column"),
         ("drag", "a column border to resize"),
-        ("tab", "cycle agents, PRs, issues (shift: back)"),
-        ("1 2 3", "PRs / issues / agents"),
-        ("g", "jump between an agent and its PR"),
+        ("n", "new agent on the selected issue or PR"),
+        ("s", "message the agent here (never starts one)"),
         ("p", "next agent that needs input"),
-        ("n", "new agent on the PR or issue"),
-        ("/", "filter the focused column"),
+        ("x", "close PR / issue (confirm); stop or dismiss agent"),
         ("i", "only my items"),
         ("u  F5", "update now"),
         ("o", "open in browser"),
         ("y", "copy URL"),
         ("f", "open first failing check"),
-        ("click", "a check to open it"),
         ("d", "jump to diff (PR details)"),
         ("] [", "next / previous file in diff"),
         ("a", "approve PR (confirm)"),
         ("m", "merge PR (confirm)"),
         ("w", "toggle draft / ready for review (confirm)"),
-        ("x", "close PR (confirm); stop or dismiss agent"),
         ("c", "comment"),
         ("r", "repair: run an agent on the PR"),
         ("t", "resolve CodeRabbit threads with an agent"),
@@ -1322,6 +1446,7 @@ mod tests {
             comments: 0,
             default_branch: "main".into(),
             rabbit: None,
+            closes: vec![],
         }
     }
 
@@ -1377,12 +1502,12 @@ mod tests {
     async fn first_row_of_a_group_keeps_its_header_visible() {
         let mut app = app_with_items();
         render(&mut app, 90, 12);
-        let first = app.row_ids.iter().flatten().next().cloned();
+        let first = app.lists[1].row_ids.iter().flatten().next().cloned();
         app.selected = first;
-        *app.list_state.offset_mut() = 1;
+        *app.lists[1].state.offset_mut() = 1;
         let out = render(&mut app, 90, 12);
         assert_eq!(
-            app.list_state.offset(),
+            app.lists[1].state.offset(),
             0,
             "header row is scrolled into view"
         );
@@ -1720,21 +1845,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_agent_shows_at_the_top_of_the_pr_view() {
+    async fn a_running_agent_has_its_own_page_that_names_its_pr() {
         let mut app = app_with_detail(&sample_diff(2));
         app.agents
             .push(agent_for("rebase and fix checks", State::Running));
-        let out = render(&mut app, 130, 40);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        let out = render(&mut app, 220, 40);
         assert!(out.contains("Agent · codex"));
         assert!(out.contains("running"));
         assert!(out.contains("› rebase and fix checks"));
         assert!(out.contains("1 running"), "header counts running agents");
-        let agent_at = out.find("Agent · codex").unwrap();
-        let checks_at = out.find("Checks").unwrap();
-        assert!(
-            agent_at < checks_at,
-            "the agent section sits above the checks"
-        );
+        assert!(out.contains("── Linked"), "{out}");
+        assert!(out.contains("tool#1"), "the page names the PR it works on");
     }
 
     #[tokio::test]
@@ -1747,6 +1870,8 @@ mod tests {
         a.kept_worktree = Some("/state/worktrees/w".into());
         a.prs.push("https://github.com/o/tool/pull/9".into());
         app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
         let out = render(&mut app, 220, 50);
         assert!(out.contains("done, work left in a worktree"));
         assert!(out.contains("The rebase is stopped partway"));
@@ -1768,6 +1893,8 @@ mod tests {
         let mut a = agent_for("x", State::Failed);
         a.error = Some("no local clone of o/r found".into());
         app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
         let out = render(&mut app, 130, 40);
         assert!(out.contains("✗ failed"));
         assert!(out.contains("no local clone of o/r found"));
@@ -1785,6 +1912,8 @@ mod tests {
         let mut a = agent_for("x", State::Done);
         a.summary = Some((0..60).map(|n| format!("line number {n}\n\n")).collect());
         app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
         app.detail_scroll = 0;
         let out = render(&mut app, 130, 60);
         assert!(out.contains("rest of the reply is in the log"));
@@ -1799,20 +1928,23 @@ mod tests {
         a.origin.url = "https://github.com/o/other/pull/5".into();
         app.agents.push(a);
         let out = render(&mut app, 130, 40);
-        assert!(!out.contains("── Agent"));
+        assert!(!out.contains("── Linked"), "nothing is linked to this PR");
     }
 
     #[tokio::test]
-    async fn older_agents_on_an_item_are_one_line_each() {
+    async fn a_prs_details_list_the_agents_linked_to_it() {
         let mut app = app_with_detail(&sample_diff(2));
         let mut old = agent_for("first try", State::Done);
         old.started_at -= 500;
         old.report = Some("fixed the lint errors".into());
         app.agents.push(old);
         app.agents.push(agent_for("second try", State::Running));
-        let out = render(&mut app, 130, 50);
-        assert!(out.contains("› second try"), "newest is expanded");
-        assert!(out.contains("✓ codex") && out.contains("fixed the lint errors"));
+        app.ensure_selection();
+        let out = render(&mut app, 200, 50);
+        assert!(out.contains("── Linked"), "{out}");
+        assert!(out.contains("fixed the lint errors"), "{out}");
+        assert!(out.contains("second try"));
+        assert!(out.contains("cx"), "the CLI tag is shown");
     }
 
     fn demo_app() -> App {
@@ -1823,10 +1955,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wide_terminals_show_the_agents_column_beside_the_list() {
+    async fn wide_terminals_show_the_all_columns_beside_the_list() {
         let mut app = demo_app();
         let out = render(&mut app, 235, 50);
-        assert!(app.agents_column);
+        assert!(app.all_columns);
         for g in ["Needs input", "Ready for review", "Running", "Done"] {
             assert!(out.contains(g), "{g}");
         }
@@ -1841,7 +1973,7 @@ mod tests {
         render(&mut app, 235, 50);
         app.update(crate::app::Msg::Term(
             ratatui::crossterm::event::Event::Key(ratatui::crossterm::event::KeyEvent::new(
-                ratatui::crossterm::event::KeyCode::Char('3'),
+                ratatui::crossterm::event::KeyCode::Char('2'),
                 ratatui::crossterm::event::KeyModifiers::NONE,
             )),
         ));
@@ -1858,7 +1990,7 @@ mod tests {
     async fn terminals_narrower_than_three_columns_show_only_the_focused_one() {
         let mut app = demo_app();
         let out = render(&mut app, 70, 40);
-        assert!(!app.agents_column);
+        assert!(!app.all_columns);
         assert!(!out.contains("Ready for review"), "the list has focus");
         app.pane = Pane::Agents;
         let out = render(&mut app, 70, 40);
@@ -1872,7 +2004,7 @@ mod tests {
     async fn three_columns_are_always_shown_and_the_details_are_open() {
         let mut app = demo_app();
         let out = render(&mut app, 150, 40);
-        assert!(app.agents_column);
+        assert!(app.all_columns);
         assert!(out.contains("Agents ") && out.contains("lumen-api"));
         assert!(
             out.contains("── Agent ·") || out.contains("PR acme/"),
@@ -1890,7 +2022,7 @@ mod tests {
             term.backend().buffer()[(x, 1)].fg
         };
         let agents_x = 0;
-        let list_x = app.list_area.x - 1;
+        let list_x = app.lists[1].area.x - 1;
         let detail_x = app.detail_area.x;
         assert_eq!(color_at(&mut app, list_x), Color::Yellow);
         assert_ne!(color_at(&mut app, agents_x), Color::Yellow);
@@ -2223,7 +2355,7 @@ mod tests {
     async fn refresh_timing_is_hidden_while_typing() {
         let mut app = fetched_app();
         app.mode = Mode::Filter;
-        app.filter = "abc".into();
+        app.filters[1] = "abc".into();
         let line = footer(&mut app, 130);
         assert!(!line.contains("↻") && !line.contains("next in"), "{line}");
     }
@@ -2396,7 +2528,7 @@ mod tests {
             issues: vec![issue_with(3)],
             rate_remaining: None,
         })));
-        app.tab = Tab::Issues;
+        app.set_pane(Pane::Issues);
         let out = render(&mut app, 100, 12);
         assert!(out.contains("✎ 3"), "{out}");
     }

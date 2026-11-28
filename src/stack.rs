@@ -131,6 +131,7 @@ mod tests {
             comments: 0,
             default_branch: "main".into(),
             rabbit: None,
+            closes: vec![],
         }
     }
 

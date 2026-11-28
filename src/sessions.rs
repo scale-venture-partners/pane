@@ -583,6 +583,14 @@ fn into_agent(r: Raw, mut g: GitInfo) -> Agent {
     if r.state == State::Failed {
         a.error = Some("stopped".into());
     }
+    // Only the title and the last reply count, so a passing mention long ago does not link a
+    // session to an unrelated PR.
+    let mut seen_text = a.prompt.clone();
+    if let Some(text) = &r.summary {
+        seen_text.push('\n');
+        seen_text.push_str(text);
+    }
+    a.refs = crate::gh::url_refs(&seen_text);
     if let Some(text) = r.summary {
         a.report = runner::parse_report(&text).map(|(_, t)| t).or_else(|| {
             text.lines()
@@ -997,6 +1005,42 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_linked_to_what_its_title_and_last_reply_mention() {
+        let raw = |summary: &str, older: &str| Raw {
+            backend: "claude".into(),
+            id: "claude:z".into(),
+            cwd: "/w".into(),
+            started: 1,
+            updated: 2,
+            state: State::Done,
+            title: "fix org/api#12".into(),
+            summary: Some(summary.into()),
+            source: PathBuf::new(),
+            session: None,
+            turns: vec![Turn {
+                role: "assistant".into(),
+                text: older.into(),
+            }],
+            repo_full: None,
+            branch: None,
+        };
+        let a = into_agent(
+            raw(
+                "Opened https://github.com/org/api/pull/33 for it.",
+                "earlier I looked at other/old#1",
+            ),
+            GitInfo::default(),
+        );
+        let mut refs = a.refs.clone();
+        refs.sort();
+        assert_eq!(refs, ["org/api#12", "org/api#33"]);
+        assert!(
+            !a.refs.iter().any(|r| r.contains("old")),
+            "older messages do not count"
+        );
+    }
+
+    #[test]
     fn a_missing_store_contributes_nothing() {
         let none = Path::new("/definitely/not/here");
         assert!(read_codex(none, 0, none).is_empty());
@@ -1064,6 +1108,7 @@ mod tests {
         assert_eq!(a.report.as_deref(), Some("shipped it"));
         assert_eq!(a.finished_at, Some(500));
         assert_eq!(a.thread.len(), 1);
+        assert!(a.refs.is_empty());
         assert_eq!(a.origin.label(), "r");
         assert!(a.origin.item_id.is_empty());
     }

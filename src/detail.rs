@@ -42,7 +42,7 @@ fn ago(iso: &str) -> String {
 }
 
 /// `── Title  extra ─────────` filling `width`.
-fn section(title: &str, extra: Vec<Span<'static>>, width: usize) -> Line<'static> {
+pub(crate) fn section(title: &str, extra: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let mut spans = vec![
         Span::styled("── ", DIM),
         Span::styled(title.to_string(), Style::new().bold().fg(Color::Cyan)),
@@ -284,16 +284,6 @@ fn thread_lines(a: &Agent, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// An older agent on the same item, on one line.
-fn agent_line(a: &Agent, spinner: &str, now: u64, width: usize) -> Line<'static> {
-    let (glyph, color) = state_mark(a, spinner);
-    let head = format!("{} · {} · {}", a.backend, ago_text(a, now), a.headline());
-    Line::from(vec![
-        Span::styled(format!("{glyph} "), color),
-        Span::styled(crate::ui::truncate(&head, width.saturating_sub(2)), DIM),
-    ])
-}
-
 fn severity_color(severity: &str) -> Color {
     match severity.to_ascii_lowercase().as_str() {
         "critical" => Color::Red,
@@ -375,20 +365,13 @@ fn rabbit_section(
     }
 }
 
-/// The agents that touched an item, newest first, and what is needed to draw them.
-pub struct AgentsView<'a> {
-    pub list: &'a [&'a Agent],
-    pub spinner: &'a str,
-    pub now: u64,
-}
-
 pub fn build(
     item: &Item,
     d: &Detail,
     diff_text: Option<&str>,
     diff_err: Option<&str>,
     width: usize,
-    agents: AgentsView<'_>,
+    linked: Vec<Line<'static>>,
     merge_block: Option<&str>,
 ) -> DetailView {
     let mut t: Vec<Line<'static>> = vec![];
@@ -403,19 +386,8 @@ pub fn build(
         t.push(Line::styled(reason.to_string(), Color::Red));
     }
     t.push(Line::raw(""));
-    let AgentsView { list, spinner, now } = agents;
-    if let Some((newest, older)) = list.split_first() {
-        t.extend(agent_section(newest, spinner, now, width));
-        for a in older.iter().take(4) {
-            t.push(agent_line(a, spinner, now, width));
-        }
-        if older.len() > 4 {
-            t.push(Line::styled(
-                format!("+{} older agents", older.len() - 4),
-                DIM,
-            ));
-        }
-        t.push(Line::raw(""));
+    if !linked.is_empty() {
+        t.extend(linked);
     }
 
     let mut meta = vec![Span::styled(format!("@{}", item.author), Color::Blue)];

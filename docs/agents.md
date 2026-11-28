@@ -6,16 +6,17 @@ the first implementation does.
 
 ## The idea
 
-An agent run, the PR it opened and the issue it came from are **one object seen from three
-places**. Selecting any one of them selects the others.
+An issue, the agent session working on it and the PR that comes out of it are **one chain seen
+from three columns**. Selecting any link of the chain moves the other columns onto the rest of it.
 
+- Four columns in the order of the work: issues, agents, PRs, details. The details always show
+  what is selected: an issue, a PR, or an agent's own page.
 - The **agents column** is an inbox grouped by what you must do: *Needs input*, *Ready for review*,
   *Running*, *Done*.
-- Moving through the agents column moves the PR/issue pane to that agent's PR or issue, so the
-  right side always shows the thing the agent is working on.
-- PR and issue rows carry an agent badge, and their detail view lists every agent that touched
-  them.
-- `g` jumps across: from an agent to its PR, from a PR to its agent.
+- Rows linked to the selection are tinted in every column, and the details open with a **Linked**
+  block. `←` `→` just move focus, because the neighbouring column is already on the related row.
+- `g` is a search across all three (words, `#42`, `owner/name#42`); with nothing typed it lists the
+  links of the selection.
 
 ## Model-agnostic runners
 
@@ -49,10 +50,23 @@ re-attaches to processes that are still alive, and finalizes the rest from their
 
 ## Layout
 
-pane is always three columns: agents, the PR / issue list, and the details of the selected item.
-`←` `→` move focus between them. The columns resize with `<` `>` or by dragging a border, and
-the sizes are saved in `layout.json` next to the agent records. Below 90 columns only the focused
-column is drawn.
+pane is four columns: issues, agents, PRs and the details. `←` `→` move focus between them. The
+columns resize with `<` `>` or by dragging a border, and the widths are saved in `layout.json` next
+to the agent records. From 150 columns all four are drawn; from 90 the focused column and the
+details; below that only the focused column.
+
+## Links
+
+The link graph decides what moves when you select something:
+
+| From | To | How it is known |
+| --- | --- | --- |
+| PR | issue | GitHub's closing references; `#N` or `owner/name#N` in the PR's title and description; the issue an agent working on the PR started from |
+| issue | PR | the reverse of the above, and PRs an agent started from the issue opened |
+| agent | issue, PR | the item it was started from; PR links in its output; for a session started elsewhere, the PR whose head branch its directory is on, and PR or issue links in its title and last reply |
+
+Only open PRs and issues that pane lists are linked. Each column keeps its own selection, so a
+column with nothing linked to the new selection stays where it was and is shown dim.
 
 ## Sessions started outside pane
 
@@ -113,12 +127,12 @@ returns, because the source's list shows the run.
 
 | Key | Where | Meaning |
 | --- | --- | --- |
-| `←` `→` | anywhere | move focus between agents, list and details |
-| `1` `2` `3` | anywhere | focus the PR list, the issue list, the agents |
-| `Tab` `Shift+Tab` | anywhere | cycle agents → PRs → issues |
+| `←` `→` | anywhere | move focus between issues, agents, PRs and details |
+| `1` `2` `3` | anywhere | jump to issues, agents, PRs |
+| `Tab` `Shift+Tab` | anywhere | next / previous of issues → agents → PRs |
 | `/` | list, agents | filter the focused column; each has its own filter |
 | `<` `>` | anywhere | shrink / grow the focused column |
-| `g` | anywhere | jump between an agent and its PR or issue |
+| `g` | anywhere | go to: search issues, agents and PRs; empty shows the selection's links |
 | `p` | anywhere | next agent that needs input |
 | `n` | PR, issue, agent | open the prompt editor for a new agent on the selected item |
 | `Enter` | anywhere | talk: message the selected agent, or the agent on the selected PR or issue; with none, start one |
