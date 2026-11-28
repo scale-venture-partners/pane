@@ -70,11 +70,13 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | Key | Action |
 | --- | --- |
 | `↑` `↓` `j` `k` | move |
-| `Enter` `l` / `Esc` `h` | open / close details |
-| `Tab` `1` `2` `3` | focus PRs, issues, agents |
+| `←` `→` `h` `l` | move focus between the agents, list and details columns |
+| `Enter` / `Esc` | list: focus the details; agent: go to its PR; `Esc` clears a filter or returns to the list |
+| `<` `>` `,` `.` | shrink / grow the focused column (you can also drag a border) |
+| `Tab` `1` `2` `3` | switch PRs / issues; focus the agents column |
 | `g` | jump between an agent and its PR or issue |
 | `p` | next agent that needs input |
-| `n` | new agent on the selected PR or issue (`@name` picks the backend) |
+| `n` | new agent on the selected PR or issue: opens a prompt editor |
 | `s` | answer an agent that needs input |
 | `/` | filter by text |
 | `i` | only my items |
@@ -103,6 +105,8 @@ Optional file at `~/.config/pane/config.toml` (or `$XDG_CONFIG_HOME/pane/config.
 | `[agents.<name>]` | none | add or override a backend: `command = [...]`, see [Agents](#agents) |
 | `claude_prompt` | `"Rebase this PR on its base branch and fix any failing checks."` | default prompt for the repair action |
 | `issue_prompt` | implement the issue and open a PR | default prompt when starting an agent on an issue |
+| `import_sessions` | `true` | show sessions started outside pane, from Claude Code, Codex and pi |
+| `import_days` | `7` | finished sessions older than this many days are not shown |
 | `allow_merge_into` | `[]` | branches (exact, or `prefix*`) PRs may be merged into without an open PR for them, e.g. `release/*` |
 | `coderabbit_prompt` | read, fix or answer, and resolve the threads | prompt for the CodeRabbit action |
 | `claude_args` | `["--permission-mode", "auto"]` | extra arguments for the built-in `claude` backend |
@@ -124,9 +128,12 @@ When both `orgs` and `repos` are empty, pane shows items that involve you.
 
 An agent is any coding CLI that takes a prompt, works in a directory and prints a final message. pane runs them in the background and keeps them next to the PRs and issues they work on. See [`docs/agents.md`](docs/agents.md) for the design.
 
-On a terminal at least 190 columns wide, the agents column sits to the left of the list and details; on a narrower one it is a third tab (`3`). Agents are grouped by what needs you: **Needs input**, **Ready for review**, **Running**, **Done**. Moving through the agents moves the PR or issue pane to that agent's PR, so you can read its diff, approve or merge from the agents column. `g` jumps back and forth. PR and issue rows show a marker (`?` needs input, a spinner while it runs, `✗` failed), and the details list every agent that touched the item.
+pane is always three columns: **agents**, the **PR / issue list**, and the **details** of the selected item, which are always open. `←` and `→` move focus between them (the focused column has the bright border), and `↑` `↓` move or scroll inside it. Resize a column with `<` `>` or by dragging a border; the sizes are remembered. On a terminal narrower than 90 columns only the focused column is shown.
 
-- **Start one:** `r` (repair a PR), `t` (CodeRabbit threads) or `n` (any prompt, on a PR or an issue). Edit the prompt, press Enter. Start the prompt with `@codex` or `@pi` to pick a backend for that run; otherwise `agent` from the config is used.
+Agents are grouped by what needs you: **Needs input**, **Ready for review**, **Running**, **Done**. Each row starts with two letters for the CLI (`cc` Claude Code, `cx` Codex, `pi`). Moving through the agents moves the list and details to that agent's PR, so you can read its diff, approve or merge from the agents column. `g` jumps back and forth. PR and issue rows show a marker (`?` needs input, a spinner while it runs, `✗` failed), and the details list every agent that touched the item.
+
+- **Sessions you started yourself:** when pane starts, and every 45 seconds after, it reads the sessions of every installed CLI and lists them with the agents it started. Claude Code sessions come from `claude agents --json`, Codex sessions from `~/.codex/sessions` (or `$CODEX_HOME`), pi sessions from `~/.pi/agent/sessions` (or `$PI_CODING_AGENT_DIR`). Waiting and running sessions are always shown, finished ones for `import_days` days. A session in a git checkout whose branch is a PR's head branch is attached to that PR. pane cannot answer or stop a session it did not start (it says where to do that); `x` dismisses a finished one, and it stays dismissed. Set `import_sessions = false` to turn this off.
+- **Start one:** `r` (repair a PR), `t` (CodeRabbit threads) or `n` (any prompt, on a PR or an issue) open a prompt editor: a window with word wrapping, cursor movement and paste (multi-line pastes keep their lines). `Enter` runs it; `\` then `Enter` or `Alt+Enter` adds a line; `Esc` cancels but keeps the text as a draft for the next prompt. The row of agent names at the top shows which CLIs will run it: `Tab` steps through each one alone and then all of them, and clicking a name toggles it, so one prompt can run on Claude Code, Codex and pi at once (each in its own worktree). Starting the prompt with `@codex` runs only that one.
 - **Answer one:** an agent that ends with `needs input:` stops and moves to **Needs input**. `s` starts a new run for the same item whose prompt carries the original task, the agent's report and your answer. This needs no session resume, so it works on every backend.
 - **Stop one:** `x` in the agents column (asks first). On a finished agent it dismisses it.
 - **Backends:** built-in presets run `claude -p`, `codex exec` and `pi -p`. Any other CLI works with a table in the config:

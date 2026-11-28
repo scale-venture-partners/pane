@@ -20,6 +20,10 @@ repos = ["octocat/hello-world"]
 # The repair action (press r on a PR). The prompt can be edited before each run.
 claude_prompt = "Rebase this PR on its base branch and fix any failing checks."
 
+# Show sessions started outside pane (Claude Code, Codex, pi), and how many days of finished ones.
+# import_sessions = true
+# import_days = 7
+
 # Default prompt when pressing n on an issue.
 # issue_prompt = "Implement this issue on a new branch and open a pull request for it."
 

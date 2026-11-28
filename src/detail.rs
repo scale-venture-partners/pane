@@ -4,7 +4,7 @@ use crate::agents::{Agent, State};
 use crate::diff;
 use crate::gh::{Ci, Detail, Item, Kind};
 use crate::markdown;
-use crate::ui::{age, badge, chip, ci_span, gone_color, short_duration, DIM, RABBIT};
+use crate::ui::{age, badge, chip, ci_span, gone_color, short_age, short_duration, DIM, RABBIT};
 use chrono::{DateTime, Utc};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
@@ -187,7 +187,7 @@ pub fn state_mark(a: &Agent, spinner: &str) -> (String, Color) {
 }
 
 fn ago_text(a: &Agent, now: u64) -> String {
-    format!("{} ago", short_duration(a.age_secs(now)))
+    format!("{} ago", short_age(a.age_secs(now)))
 }
 
 /// One agent: progress while it runs, its reply and where to find the rest after.
@@ -205,6 +205,9 @@ pub fn agent_section(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Li
     let mut extra = vec![Span::styled(status, color)];
     if a.finished_at.is_some() {
         extra.push(Span::styled(format!("  {}", ago_text(a, now)), DIM));
+    }
+    if a.external {
+        extra.push(Span::styled("  started outside pane", DIM));
     }
     let mut lines = vec![section(&format!("Agent · {}", a.backend), extra, width)];
     lines.push(Line::from(vec![
@@ -240,7 +243,13 @@ pub fn agent_section(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Li
         }
     }
     lines.push(Line::raw(""));
-    lines.push(Line::styled(format!("log: {}", a.log.display()), DIM));
+    if let Some(dir) = a.cwd.as_ref().filter(|_| a.external) {
+        lines.push(Line::styled(format!("directory: {}", dir.display()), DIM));
+    }
+    if !a.log.as_os_str().is_empty() {
+        let what = if a.external { "session file" } else { "log" };
+        lines.push(Line::styled(format!("{what}: {}", a.log.display()), DIM));
+    }
     if let Some(p) = &a.kept_worktree {
         lines.push(Line::styled(
             format!("worktree kept: {}", p.display()),

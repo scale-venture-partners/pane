@@ -71,16 +71,33 @@ impl App {
     /// The PR or issue to show for an agent: its own PR, or for an issue run the first PR it
     /// opened, else the issue.
     pub fn agent_item(&self, a: &Agent) -> Option<&Item> {
-        if !a.origin.is_pr {
-            if let Some(pr) = a
-                .prs
-                .iter()
-                .find_map(|u| self.prs.iter().find(|p| &p.url == u))
-            {
-                return Some(pr);
-            }
+        if a.origin.is_pr {
+            return self.item_by_id(&a.origin.item_id);
+        }
+        if let Some(pr) = self
+            .prs
+            .iter()
+            .find(|p| p.gone.is_none() && self.agent_matches(a, p))
+        {
+            return Some(pr);
         }
         self.item_by_id(&a.origin.item_id)
+    }
+
+    /// Whether the agent started from, opened, or is working on the branch of this item.
+    pub fn agent_matches(&self, a: &Agent, item: &Item) -> bool {
+        a.touches(&item.id, &item.url)
+            || (a.external
+                && !a.origin.repo_full.is_empty()
+                && a.origin.repo_full == item.repo_full
+                && !item.head.is_empty()
+                && a.branch.as_deref() == Some(item.head.as_str()))
+    }
+
+    fn agent_has_open_pr(&self, a: &Agent) -> bool {
+        self.prs
+            .iter()
+            .any(|p| p.gone.is_none() && self.agent_matches(a, p))
     }
 
     /// Agents that started from, or opened, this item; newest first. Dismissed ones are left out.
@@ -88,7 +105,7 @@ impl App {
         let mut v: Vec<&Agent> = self
             .agents
             .iter()
-            .filter(|a| !a.archived && a.touches(&item.id, &item.url))
+            .filter(|a| !a.archived && self.agent_matches(a, item))
             .collect();
         v.sort_by_key(|a| std::cmp::Reverse(a.started_at));
         v
@@ -110,13 +127,12 @@ impl App {
 
     /// Indexes into `agents`, grouped by urgency and newest first within a group.
     pub fn agent_groups(&self) -> Vec<(Group, Vec<usize>)> {
-        let open = |url: &str| self.prs.iter().any(|p| p.url == url && p.gone.is_none());
         let mut all: Vec<(Group, usize)> = self
             .agents
             .iter()
             .enumerate()
             .filter(|(_, a)| !a.archived)
-            .map(|(i, a)| (a.group(open), i))
+            .map(|(i, a)| (a.group(self.agent_has_open_pr(a)), i))
             .collect();
         all.sort_by(|(ga, ia), (gb, ib)| {
             ga.cmp(gb).then_with(|| {
@@ -264,7 +280,9 @@ impl App {
     pub fn dispatch_item(&self) -> Option<Item> {
         if self.pane == Pane::Agents {
             let a = self.selected_agent()?;
-            self.item_by_id(&a.origin.item_id).cloned()
+            self.item_by_id(&a.origin.item_id)
+                .or_else(|| self.agent_item(a))
+                .cloned()
         } else {
             self.selected_item()
         }
@@ -410,7 +428,7 @@ impl App {
     }
 
     fn persist(&mut self, id: &str) {
-        if !self.persist_agents {
+        if !self.persist_agents || self.agents.iter().any(|a| a.id == id && a.external) {
             return;
         }
         let Some(a) = self.agents.iter().find(|a| a.id == id) else {
@@ -482,9 +500,56 @@ impl App {
         }
     }
 
+    fn dismissed_file() -> std::path::PathBuf {
+        runner::state_dir().join("dismissed.txt")
+    }
+
+    /// Remembers that an imported session was dismissed, since it has no record of its own.
+    fn dismiss_external(&mut self, id: &str) {
+        self.dismissed.insert(id.to_string());
+        if !self.persist_agents {
+            return;
+        }
+        use std::io::Write;
+        let file = Self::dismissed_file();
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+        {
+            let _ = writeln!(f, "{id}");
+        }
+    }
+
+    /// Replaces the imported sessions with a fresh read of the CLIs' stores.
+    pub fn on_sessions(&mut self, mut list: Vec<Agent>, errors: Vec<String>) {
+        for a in &mut list {
+            a.archived = self.dismissed.contains(&a.id);
+        }
+        self.agents.retain(|a| !a.external);
+        self.agents.extend(list);
+        if self.agent_sel.is_some() && self.selected_agent().is_none() {
+            self.agent_sel = None;
+        }
+        match errors.first() {
+            Some(e) if self.import_error.as_ref() != Some(e) => {
+                self.set_status(e.clone(), true);
+                self.import_error = Some(e.clone());
+            }
+            Some(_) => {}
+            None => self.import_error = None,
+        }
+    }
+
     /// Loads the saved agents and re-attaches to runs that were still going when pane last quit.
     pub fn load_agents(&mut self) {
         self.persist_agents = true;
+        self.dismissed = std::fs::read_to_string(Self::dismissed_file())
+            .map(|t| t.lines().map(str::to_string).collect())
+            .unwrap_or_default();
         self.attach(agents::load_all());
     }
 
@@ -524,6 +589,13 @@ impl App {
             })
         };
         match id.and_then(|id| self.agents.iter().find(|a| a.id == id)) {
+            Some(a) if a.external => self.set_status(
+                format!(
+                    "pane did not start this session: answer it in {}",
+                    a.backend
+                ),
+                true,
+            ),
             Some(a) if a.state == State::NeedsInput => {
                 self.mode = Mode::Compose(Box::new(Compose {
                     area: TextArea::default(),
@@ -571,11 +643,22 @@ impl App {
         let Some(a) = self.selected_agent() else {
             return;
         };
+        if a.is_running() && a.external {
+            let backend = a.backend.clone();
+            self.set_status(
+                format!("pane did not start this session: stop it in {backend}"),
+                true,
+            );
+            return;
+        }
         if a.is_running() {
             self.mode = Mode::StopAgent(a.id.clone());
             return;
         }
         let id = a.id.clone();
+        if a.external {
+            self.dismiss_external(&id);
+        }
         let ids = self.visible_agent_ids();
         let pos = ids.iter().position(|i| *i == id).unwrap_or(0);
         if let Some(a) = self.agents.iter_mut().find(|a| a.id == id) {

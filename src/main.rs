@@ -10,6 +10,7 @@ mod diff;
 mod gh;
 mod markdown;
 mod runner;
+mod sessions;
 mod stack;
 mod textarea;
 mod ui;
@@ -117,6 +118,25 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             let r = gh::viewer().await.map_err(|e| format!("{e:#}"));
             let _ = viewer_tx.send(Msg::Viewer(r));
+        });
+    }
+
+    if !demo && cfg.import_sessions {
+        let (import_tx, import_cfg) = (tx.clone(), cfg.clone());
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(45));
+            loop {
+                iv.tick().await;
+                let c = import_cfg.clone();
+                let Ok((list, errors)) =
+                    tokio::task::spawn_blocking(move || sessions::import(&c)).await
+                else {
+                    continue;
+                };
+                if import_tx.send(Msg::Sessions(list, errors)).is_err() {
+                    break;
+                }
+            }
         });
     }
 

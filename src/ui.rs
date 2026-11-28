@@ -416,14 +416,30 @@ fn pr_chip(a: &Agent) -> Option<String> {
     Some(format!("→#{n}"))
 }
 
+/// Two letters that say which CLI an agent is: `cc` Claude Code, `cx` Codex, `pi`.
+fn backend_tag(backend: &str) -> String {
+    match backend {
+        "claude" => "cc".into(),
+        "codex" => "cx".into(),
+        other => other.chars().take(2).collect(),
+    }
+}
+
 fn agent_row(a: &Agent, spinner: &str, now: u64, width: usize) -> Line<'static> {
     let (glyph, color) = state_mark(a, spinner);
-    let what = format!("{}#{}", a.origin.repo, a.origin.number);
-    let right = format!("{:>4}", short_duration(a.age_secs(now)));
+    let what = a.origin.label();
+    let tag = backend_tag(&a.backend);
+    let right = format!("{:>4}", short_age(a.age_secs(now)));
     let chip = pr_chip(a).map(|c| format!("{c} "));
+    let what_w = if what.is_empty() {
+        0
+    } else {
+        what.chars().count() + 1
+    };
     let used = 3
-        + what.chars().count()
+        + tag.chars().count()
         + 1
+        + what_w
         + chip.as_ref().map_or(0, |c| c.chars().count())
         + right.chars().count()
         + 1;
@@ -438,11 +454,14 @@ fn agent_row(a: &Agent, spinner: &str, now: u64, width: usize) -> Line<'static> 
     };
     let mut spans = vec![
         Span::styled(format!(" {glyph} "), color),
-        Span::styled(what, Color::Blue),
-        Span::raw(" "),
-        Span::styled(head, head_style),
-        Span::raw(" ".repeat(pad + 1)),
+        Span::styled(format!("{tag} "), DIM),
     ];
+    if !what.is_empty() {
+        spans.push(Span::styled(what, Color::Blue));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled(head, head_style));
+    spans.push(Span::raw(" ".repeat(pad + 1)));
     if let Some(c) = chip {
         spans.push(Span::styled(c, Color::Cyan));
     }
@@ -1154,6 +1173,16 @@ fn main_refresh_spans(app: &App) -> Vec<Span<'static>> {
             DIM,
         )],
         None => vec![],
+    }
+}
+
+/// How long ago, in the coarsest unit that still reads well: `45s`, `12m`, `5h`, `171d`.
+pub fn short_age(secs: u64) -> String {
+    match secs {
+        0..=99 => format!("{secs}s"),
+        100..=5999 => format!("{}m", secs / 60),
+        6000..=172_799 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
     }
 }
 
@@ -2065,6 +2094,15 @@ mod tests {
             rate_remaining: Some(4000),
         })));
         app
+    }
+
+    #[test]
+    fn ages_switch_to_days_after_two_days() {
+        assert_eq!(short_age(30), "30s");
+        assert_eq!(short_age(600), "10m");
+        assert_eq!(short_age(3600 * 47), "47h");
+        assert_eq!(short_age(3600 * 48), "2d");
+        assert_eq!(short_age(4108 * 3600), "171d");
     }
 
     #[test]

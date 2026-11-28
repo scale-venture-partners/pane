@@ -47,20 +47,50 @@ Three conventions keep backends interchangeable:
 Runs are saved as JSON under `$XDG_STATE_HOME/pane/agents/` (default `~/.local/state/pane/agents/`). After a restart pane reloads them,
 re-attaches to processes that are still alive, and finalizes the rest from their logs.
 
+## Layout
+
+pane is always three columns: agents, the PR / issue list, and the details of the selected item.
+`←` `→` move focus between them. The columns resize with `<` `>` or by dragging a border, and
+the sizes are saved in `layout.json` next to the agent records. Below 90 columns only the focused
+column is drawn.
+
+## Sessions started outside pane
+
+Every installed CLI's own sessions are shown next to pane's runs, refreshed every 45 seconds:
+
+- Claude Code: `claude agents --json --all`.
+- Codex: `rollout-*.jsonl` under `$CODEX_HOME/sessions` (default `~/.codex/sessions`). Codex's
+  internal reviewer sessions are skipped.
+- pi: session files under `$PI_CODING_AGENT_DIR/sessions` (default `~/.pi/agent/sessions`).
+
+Sessions whose directory is one of pane's own worktrees are skipped, since pane already has a
+record of those. A session is attached to a PR when its directory is a checkout of the PR's
+repository on the PR's head branch. These are read-only: pane cannot answer or stop them.
+
 ## Keys
 
 | Key | Where | Meaning |
 | --- | --- | --- |
-| `1` `2` `3` | anywhere | focus PRs, issues, agents; `Tab` cycles |
+| `←` `→` | anywhere | move focus between agents, list and details |
+| `1` `2` `3` | anywhere | focus the PR list, the issue list, the agents; `Tab` toggles PRs and issues |
+| `<` `>` | anywhere | shrink / grow the focused column |
 | `g` | anywhere | jump between an agent and its PR or issue |
 | `p` | anywhere | next agent that needs input |
-| `n` | PR, issue, agent | new agent on the selected item (`@backend` prefix picks one) |
+| `n` | PR, issue, agent | open the prompt editor for a new agent on the selected item |
 | `s` | agent, PR | answer an agent that needs input |
 | `x` | agent | stop a running agent, or dismiss a finished one |
 | `r` `t` | PR | unchanged: repair, CodeRabbit |
 
 Commands stay single letters and case-insensitive. `x` means "end this" in both panes: close the
 PR, stop or dismiss the agent.
+
+## The prompt editor
+
+A window over the screen with word wrapping, so long prompts stay readable. `Enter` runs,
+`\` + `Enter` or `Alt+Enter` adds a line, bracketed paste keeps pasted lines, `Esc` cancels and
+keeps a draft. `Tab` cycles the backends (each alone, then all) and clicking a backend toggles it;
+every chosen backend gets its own run in its own worktree. Two runs of the same backend on one item
+are refused.
 
 ## Answering an agent
 
@@ -80,6 +110,5 @@ every backend because it needs no session resume.
 
 - A JSON-lines adapter protocol over stdio, or the Agent Client Protocol, for backends that can
   report structured state, stream output, resume sessions and ask questions mid-run.
-- Importing sessions that were started outside pane.
 - Giving backends a way to write their final message to a file pane names (codex has `--output-last-message`), so the log can stay a raw transcript.
 - Posting an agent's summary as a PR comment.

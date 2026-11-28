@@ -52,6 +52,8 @@ pub enum Msg {
     AgentDone(String, Result<runner::Outcome, String>),
     /// A run that outlived pane has ended.
     AgentGone(String),
+    /// A fresh read of the sessions started outside pane, and what could not be read.
+    Sessions(Vec<Agent>, Vec<String>),
 }
 
 /// Which of the three columns has the keyboard.
@@ -140,6 +142,9 @@ pub struct App {
     /// The last prompt that was cancelled with text in it, offered again next time.
     pub draft: Option<String>,
     pub compose_chips: Vec<(Rect, usize)>,
+    /// Imported sessions the user dismissed, by id.
+    dismissed: HashSet<String>,
+    import_error: Option<String>,
     pub agents_width: Option<u16>,
     /// Share of the space right of the agents column that the list takes, in percent.
     pub list_pct: u16,
@@ -233,6 +238,8 @@ impl App {
             pane: Pane::List,
             draft: None,
             compose_chips: vec![],
+            dismissed: HashSet::new(),
+            import_error: None,
             agents_width: None,
             list_pct: 45,
             detail_area: Rect::default(),
@@ -703,6 +710,7 @@ impl App {
             Msg::AgentStarted(id, pid) => self.on_agent_started(id, pid),
             Msg::AgentDone(id, r) => self.on_agent_done(id, r),
             Msg::AgentGone(id) => self.on_agent_gone(id),
+            Msg::Sessions(list, errors) => self.on_sessions(list, errors),
         }
         !tick || self.tick_needs_redraw()
     }
@@ -2388,6 +2396,165 @@ mod tests {
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.draft.as_deref(), Some("@nope do a thing"));
         assert!(app.agents.is_empty());
+    }
+
+    fn external(id: &str, backend: &str, state: State, branch: Option<&str>) -> Agent {
+        let origin = Origin {
+            item_id: String::new(),
+            repo: "a".into(),
+            repo_full: "o/a".into(),
+            number: 0,
+            is_pr: false,
+            url: String::new(),
+        };
+        let mut a = Agent::new(
+            id.into(),
+            backend.into(),
+            "an outside session".into(),
+            origin,
+            "".into(),
+            50,
+        );
+        a.state = state;
+        a.external = true;
+        a.branch = branch.map(str::to_string);
+        a
+    }
+
+    #[tokio::test]
+    async fn imported_sessions_replace_the_previous_import_and_keep_pane_runs() {
+        let mut app = app_with_agents();
+        app.on_sessions(
+            vec![external("claude:1", "claude", State::Done, None)],
+            vec![],
+        );
+        assert_eq!(app.agents.len(), 4);
+        app.on_sessions(
+            vec![
+                external("codex:2", "codex", State::Running, None),
+                external("pi:3", "pi", State::NeedsInput, None),
+            ],
+            vec![],
+        );
+        let ids: Vec<&str> = app.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["n1", "r2", "d3", "codex:2", "pi:3"]);
+        assert_eq!(app.agent_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_session_on_a_prs_branch_shows_up_on_that_pr() {
+        let mut app = loaded_app();
+        app.prs.iter_mut().find(|p| p.id == "a2").unwrap().head = "feat/x".into();
+        app.on_sessions(
+            vec![
+                external("codex:1", "codex", State::Done, Some("feat/x")),
+                external("pi:2", "pi", State::Done, Some("other")),
+                external("claude:3", "claude", State::Done, None),
+            ],
+            vec![],
+        );
+        let pr = app.item_by_id("a2").unwrap().clone();
+        let on: Vec<&str> = app.agents_for(&pr).iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(on, ["codex:1"]);
+        let linked = app.agents.iter().find(|a| a.id == "codex:1").unwrap();
+        assert_eq!(app.agent_item(linked).map(|i| i.id.as_str()), Some("a2"));
+        assert_eq!(
+            app.agent_groups()[0].0,
+            crate::agents::Group::Ready,
+            "a finished session on an open PR is ready for review"
+        );
+        let unlinked = app.agents.iter().find(|a| a.id == "claude:3").unwrap();
+        assert!(app.agent_item(unlinked).is_none());
+        app.prs.iter_mut().find(|p| p.id == "a2").unwrap().gone = Some("MERGED".into());
+        let linked = app.agents.iter().find(|a| a.id == "codex:1").unwrap();
+        assert!(
+            app.agent_item(linked).is_none(),
+            "a merged PR is not followed"
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_from_other_repos_do_not_match_by_branch_name() {
+        let mut app = loaded_app();
+        app.prs.iter_mut().find(|p| p.id == "b3").unwrap().head = "feat/x".into();
+        app.on_sessions(
+            vec![external("pi:1", "pi", State::Done, Some("feat/x"))],
+            vec![],
+        );
+        let pr = app.item_by_id("b3").unwrap().clone();
+        assert!(
+            app.agents_for(&pr).is_empty(),
+            "the session is in o/a, the PR in o/b"
+        );
+    }
+
+    #[tokio::test]
+    async fn imported_sessions_cannot_be_answered_or_stopped_but_can_be_dismissed() {
+        let mut app = loaded_app();
+        app.on_sessions(
+            vec![
+                external("claude:1", "claude", State::NeedsInput, None),
+                external("codex:2", "codex", State::Running, None),
+                external("pi:3", "pi", State::Done, None),
+            ],
+            vec![],
+        );
+        press(&mut app, KeyCode::Char('3'));
+        app.agent_sel = Some("claude:1".into());
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.error && s.text.contains("answer it in claude")));
+        app.agent_sel = Some("codex:2".into());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(
+            matches!(app.mode, Mode::Normal),
+            "no stop prompt for a session pane did not start"
+        );
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("stop it in codex")));
+        app.agent_sel = Some("pi:3".into());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.agents.iter().find(|a| a.id == "pi:3").unwrap().archived);
+        app.on_sessions(vec![external("pi:3", "pi", State::Done, None)], vec![]);
+        assert!(
+            app.agents.iter().find(|a| a.id == "pi:3").unwrap().archived,
+            "a dismissed session stays dismissed across imports"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_import_error_is_shown_once_until_it_changes() {
+        let mut app = loaded_app();
+        app.on_sessions(vec![], vec!["claude agents failed: boom".into()]);
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+        app.status = None;
+        app.on_sessions(vec![], vec!["claude agents failed: boom".into()]);
+        assert!(
+            app.status.is_none(),
+            "the same error is not repeated every refresh"
+        );
+        app.on_sessions(vec![], vec!["claude agents failed: other".into()]);
+        assert!(app.status.is_some());
+        app.on_sessions(vec![], vec![]);
+        app.on_sessions(vec![], vec!["claude agents failed: boom".into()]);
+        assert!(
+            app.status.is_some(),
+            "it is reported again after a clean import"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_vanishes_clears_the_selection() {
+        let mut app = loaded_app();
+        app.on_sessions(vec![external("pi:1", "pi", State::Done, None)], vec![]);
+        app.agent_sel = Some("pi:1".into());
+        app.on_sessions(vec![], vec![]);
+        assert!(app.agent_sel.is_none());
     }
 
     #[tokio::test]

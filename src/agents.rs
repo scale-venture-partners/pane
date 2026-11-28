@@ -74,6 +74,14 @@ pub struct Agent {
     /// The user asked for it to stop.
     #[serde(default)]
     pub stopped: bool,
+    /// Started outside pane and read from the CLI's own session store.
+    #[serde(default)]
+    pub external: bool,
+    /// The git branch the session's directory was on, for matching it to a PR.
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
 }
 
 /// Where an agent sits in the inbox, most urgent first.
@@ -140,6 +148,9 @@ impl Agent {
             prs: vec![],
             archived: false,
             stopped: false,
+            external: false,
+            branch: None,
+            cwd: None,
         }
     }
 
@@ -243,19 +254,13 @@ impl Agent {
         self.origin.item_id == item_id || self.prs.iter().any(|p| p == url)
     }
 
-    pub fn group(&self, pr_is_open: impl Fn(&str) -> bool) -> Group {
+    /// `has_open_pr`: a PR this agent started from, opened or is working in is still open.
+    pub fn group(&self, has_open_pr: bool) -> Group {
         match self.state {
             State::NeedsInput | State::Failed => Group::NeedsInput,
             State::Running => Group::Running,
-            State::Done => {
-                let linked_open = self.prs.iter().any(|u| pr_is_open(u))
-                    || (self.origin.is_pr && pr_is_open(&self.origin.url));
-                if linked_open {
-                    Group::Ready
-                } else {
-                    Group::Done
-                }
-            }
+            State::Done if has_open_pr => Group::Ready,
+            State::Done => Group::Done,
         }
     }
 }
@@ -410,16 +415,13 @@ mod tests {
 
     #[test]
     fn groups_follow_urgency() {
-        let open = |u: &str| u.ends_with("/7");
         let mut a = finished_with("result: ok", Some(0));
-        assert_eq!(a.group(open), Group::Ready);
-        a.origin.url = "https://github.com/o/r/pull/8".into();
-        a.prs.clear();
-        assert_eq!(a.group(open), Group::Done);
+        assert_eq!(a.group(true), Group::Ready);
+        assert_eq!(a.group(false), Group::Done);
         a.state = State::Failed;
-        assert_eq!(a.group(open), Group::NeedsInput);
+        assert_eq!(a.group(true), Group::NeedsInput);
         a.state = State::Running;
-        assert_eq!(a.group(open), Group::Running);
+        assert_eq!(a.group(false), Group::Running);
         assert!(Group::NeedsInput < Group::Ready && Group::Ready < Group::Running);
     }
 

@@ -40,6 +40,10 @@ pub struct Config {
     pub agents: BTreeMap<String, AgentCmd>,
     /// Default prompt when starting an agent on an issue.
     pub issue_prompt: String,
+    /// Show sessions started outside pane, from Claude Code, Codex and pi.
+    pub import_sessions: bool,
+    /// Finished sessions older than this many days are not shown.
+    pub import_days: u64,
     /// Directories searched for local checkouts of the repos you act on.
     pub repo_roots: Vec<String>,
 }
@@ -60,6 +64,8 @@ impl Default for Config {
             agents: BTreeMap::new(),
             issue_prompt: "Implement this issue on a new branch and open a pull request for it."
                 .into(),
+            import_sessions: true,
+            import_days: 7,
             repo_roots: [
                 "~/code",
                 "~/src",
@@ -143,6 +149,9 @@ impl Config {
         }
         if let Some((name, _)) = self.agents.iter().find(|(_, c)| c.command.is_empty()) {
             bail!("agents.{name}.command must not be empty");
+        }
+        if self.import_days == 0 {
+            bail!("import_days must be at least 1");
         }
         if self.issue_prompt.trim().is_empty() {
             bail!("issue_prompt must not be empty");

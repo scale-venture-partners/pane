@@ -21,16 +21,17 @@ fn expand_home(p: &str) -> PathBuf {
     }
 }
 
-/// True when a git remote URL points at `owner/name` on any host (https or ssh form).
-pub fn remote_matches(url: &str, repo_full: &str) -> bool {
+/// The `owner/name` a git remote URL points at (https or ssh form), on any host.
+pub fn repo_from_remote(url: &str) -> Option<String> {
     let url = url.trim().trim_end_matches('/').trim_end_matches(".git");
     let tail = url.rsplit([':', '/']).take(2).collect::<Vec<_>>();
-    let found = format!(
-        "{}/{}",
-        tail.get(1).copied().unwrap_or(""),
-        tail.first().copied().unwrap_or("")
-    );
-    found.eq_ignore_ascii_case(repo_full)
+    let (name, owner) = (tail.first()?, tail.get(1)?);
+    (!name.is_empty() && !owner.is_empty()).then(|| format!("{owner}/{name}"))
+}
+
+/// True when a git remote URL points at `owner/name` on any host (https or ssh form).
+pub fn remote_matches(url: &str, repo_full: &str) -> bool {
+    repo_from_remote(url).is_some_and(|f| f.eq_ignore_ascii_case(repo_full))
 }
 
 fn origin_url(dir: &Path) -> Option<String> {
