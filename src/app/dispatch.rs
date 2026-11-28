@@ -320,6 +320,7 @@ impl App {
             .filter(|n| {
                 *n == self.cfg.agent
                     || self.cfg.agents.contains_key(n)
+                    || self.cfg.is_remote(n)
                     || self
                         .cfg
                         .backend(n)
@@ -407,7 +408,8 @@ impl App {
         }
         let id = agents::new_id();
         let log = runner::log_path(&item, &id);
-        let agent = Agent::new(
+        let remote = self.cfg.is_remote(&backend);
+        let mut agent = Agent::new(
             id.clone(),
             backend,
             shown,
@@ -415,22 +417,44 @@ impl App {
             log.clone(),
             agents::now_secs(),
         );
+        agent.transient = remote;
         self.agents.push(agent);
         self.persist(&id);
-        let base_branch = match item.kind {
-            Kind::Pr => Some(item.head.clone()),
-            Kind::Issue => (!item.default_branch.is_empty()).then(|| item.default_branch.clone()),
-        };
-        let spec = runner::Spec {
-            template,
-            repo_full: item.repo_full.clone(),
-            base_branch,
-            prompt: runner::build_prompt(&item, &task, self.cfg.claude_worktree),
-            worktree: runner::worktree_dir(&id),
-            use_worktree: self.cfg.claude_worktree,
-            log,
-            cwd: None,
-            session: None,
+        let spec = if remote {
+            runner::Spec {
+                template,
+                repo_full: item.repo_full.clone(),
+                base_branch: None,
+                prompt: runner::build_remote_prompt(&item, &task),
+                worktree: std::path::PathBuf::new(),
+                use_worktree: false,
+                log,
+                cwd: Some(std::env::temp_dir()),
+                vars: vec![
+                    ("repo".into(), item.repo_full.clone()),
+                    ("branch".into(), item.head.clone()),
+                    ("url".into(), item.url.clone()),
+                    ("number".into(), item.number.to_string()),
+                ],
+            }
+        } else {
+            let base_branch = match item.kind {
+                Kind::Pr => Some(item.head.clone()),
+                Kind::Issue => {
+                    (!item.default_branch.is_empty()).then(|| item.default_branch.clone())
+                }
+            };
+            runner::Spec {
+                template,
+                repo_full: item.repo_full.clone(),
+                base_branch,
+                prompt: runner::build_prompt(&item, &task, self.cfg.claude_worktree),
+                worktree: runner::worktree_dir(&id),
+                use_worktree: self.cfg.claude_worktree,
+                log,
+                cwd: None,
+                vars: vec![],
+            }
         };
         self.launch(id, spec);
         true
@@ -508,7 +532,7 @@ impl App {
                 a.archived = true;
                 let backend = a.backend.clone();
                 self.set_status(
-                    format!("message sent: {backend} continues in the background"),
+                    format!("sent to {backend}: it will show up in the list shortly"),
                     false,
                 );
                 self.persist(id);
@@ -674,18 +698,17 @@ impl App {
             return;
         }
         if a.external {
-            if a.session.is_none() {
-                self.set_status("that session has no id to message it by", true);
-                return;
-            }
-            if self.cfg.resume_command(&a.backend).is_none() {
+            let resumable = a.session.is_some() && self.cfg.resume_command(&a.backend).is_some();
+            if !resumable && !self.cfg.is_remote(&a.backend) {
                 let b = a.backend.clone();
-                self.set_status(
+                let text = if a.session.is_none() {
+                    "that session has no id to message it by".to_string()
+                } else {
                     format!(
                         "pane cannot message {b} sessions: add `resume = [...]` to [agents.{b}]"
-                    ),
-                    true,
-                );
+                    )
+                };
+                self.set_status(text, true);
                 return;
             }
         }
@@ -719,7 +742,11 @@ impl App {
             return;
         };
         if old.external {
-            self.resume_external(&old, text);
+            if old.session.is_some() && self.cfg.resume_command(&old.backend).is_some() {
+                self.resume_external(&old, text);
+            } else {
+                self.follow_up_remote(&old, text);
+            }
             return;
         }
         let Some(item) = self.item_by_id(&old.origin.item_id).cloned() else {
@@ -740,6 +767,56 @@ impl App {
         }
     }
 
+    /// Messages a run on a source that cannot resume it by submitting a follow-up run that carries
+    /// the earlier task, its last report and the message.
+    fn follow_up_remote(&mut self, old: &Agent, text: String) {
+        let Some(template) = self.cfg.backend(&old.backend) else {
+            self.set_status("pane cannot message that session", true);
+            return;
+        };
+        let mut prompt = format!("Continue earlier work.\n\nEarlier task: {}\n", old.prompt);
+        if let Some(report) = &old.summary {
+            prompt.push_str(&format!("\nIts last report:\n{report}\n"));
+        } else {
+            for t in &old.thread {
+                prompt.push_str(&format!("\n{}: {}\n", t.role, t.text));
+            }
+        }
+        prompt.push_str(&format!("\nMy message: {text}"));
+        let id = agents::new_id();
+        let log = runner::log_dir().join(format!("{}-followup-{id}.log", old.backend));
+        let mut agent = Agent::new(
+            id.clone(),
+            old.backend.clone(),
+            format!("↩ {text}"),
+            old.origin.clone(),
+            log.clone(),
+            agents::now_secs(),
+        );
+        agent.transient = true;
+        self.agents.push(agent);
+        self.persist(&id);
+        self.launch(
+            id,
+            runner::Spec {
+                template,
+                repo_full: old.origin.repo_full.clone(),
+                base_branch: None,
+                prompt,
+                worktree: std::path::PathBuf::new(),
+                use_worktree: false,
+                log,
+                cwd: Some(std::env::temp_dir()),
+                vars: vec![
+                    ("repo".into(), old.origin.repo_full.clone()),
+                    ("branch".into(), old.branch.clone().unwrap_or_default()),
+                    ("url".into(), old.origin.url.clone()),
+                    ("number".into(), old.origin.number.to_string()),
+                ],
+            },
+        );
+    }
+
     /// Resumes a session that pane did not start, in its own directory, with `text` as the next
     /// message. A command that only hands the message over (`--bg`) leaves no run behind.
     fn resume_external(&mut self, old: &Agent, text: String) {
@@ -749,9 +826,13 @@ impl App {
             self.set_status("pane cannot message that session", true);
             return;
         };
-        let Some(cwd) = old.cwd.clone().filter(|d| d.is_dir()) else {
-            self.set_status("the session's directory no longer exists", true);
-            return;
+        let cwd = match old.cwd.clone().filter(|d| !d.as_os_str().is_empty()) {
+            Some(dir) if dir.is_dir() => dir,
+            Some(_) => {
+                self.set_status("the session's directory no longer exists", true);
+                return;
+            }
+            None => std::env::temp_dir(),
         };
         let id = agents::new_id();
         let log = runner::log_dir().join(format!("{}-resume-{id}.log", old.backend));
@@ -778,7 +859,7 @@ impl App {
                 use_worktree: false,
                 log,
                 cwd: Some(cwd),
-                session: Some(session),
+                vars: vec![("session".into(), session)],
             },
         );
     }

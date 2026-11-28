@@ -50,6 +50,8 @@ repo_roots = ["~/code", "~/src"]
 # [sources.runs]
 # command = ["my-cli", "runs", "--json"]
 # backend = "mine"
+# spawn = ["my-cli", "run", "--repo", "{repo}", "--no-wait", "{prompt}"]   # start runs from pane
+# resume = ["my-cli", "send", "{session}", "{prompt}"]                         # optional: message a run
 
 # Add or override an agent backend. Keep these tables last: a table swallows the keys after it.
 # The command takes the prompt on stdin, or in any argument that contains {prompt}, and works in

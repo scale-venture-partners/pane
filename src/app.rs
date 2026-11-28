@@ -2789,8 +2789,149 @@ mod tests {
         assert!(app
             .status
             .as_ref()
-            .is_some_and(|s| s.text.contains("message sent")));
+            .is_some_and(|s| s.text.contains("sent to mine")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hosted_config(spawn: &str, resume: Option<&[&str]>) -> Config {
+        let mut c = Config {
+            repo_roots: vec![],
+            ..Config::default()
+        };
+        c.sources.insert(
+            "runs".into(),
+            crate::config::SourceCmd {
+                command: vec!["true".into()],
+                backend: Some("hosted".into()),
+                spawn: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    spawn.into(),
+                    "{repo}".into(),
+                    "{number}".into(),
+                    "{branch}".into(),
+                    "{prompt}".into(),
+                ]),
+                resume: resume.map(|r| r.iter().map(|s| s.to_string()).collect()),
+            },
+        );
+        c
+    }
+
+    async fn drain_until_done(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>) {
+        loop {
+            match rx.recv().await.expect("a message") {
+                Msg::AgentDone(id, r) => {
+                    app.update(Msg::AgentDone(id, r));
+                    return;
+                }
+                other => {
+                    app.update(other);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_with_spawn_is_offered_and_starts_runs_without_a_local_checkout() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            hosted_config("echo \"repo=$0 num=$1 branch=$2\"; echo \"$3\"", None),
+            tx,
+            Arc::new(Notify::new()),
+        );
+        app.update(Msg::List(Ok(Snapshot {
+            prs: vec![item("a", 1, 1), item("a", 2, 2)],
+            issues: vec![],
+            rate_remaining: None,
+        })));
+        assert!(app.installed_backends().contains(&"hosted".to_string()));
+        assert!(app.cfg.is_remote("hosted"));
+        let n = app.start_agents("fix the flaky test".into(), vec!["hosted".into()]);
+        assert_eq!(n, 1);
+        assert!(app.agents[0].transient, "the source lists its own runs");
+        drain_until_done(&mut app, &mut rx).await;
+        let a = &app.agents[0];
+        assert_eq!(a.state, State::Done, "{:?}", a.error);
+        assert!(
+            a.archived,
+            "the pane record is hidden once the source can show it"
+        );
+        let log = std::fs::read_to_string(&a.log).unwrap();
+        assert!(log.contains("repo=o/a num=2"), "{log}");
+        assert!(log.contains("Task: fix the flaky test"), "{log}");
+        assert!(
+            !log.contains("worktree"),
+            "no local checkout instructions: {log}"
+        );
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("sent to hosted")));
+    }
+
+    #[tokio::test]
+    async fn messaging_a_run_on_a_source_without_resume_submits_a_follow_up() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            hosted_config("echo \"repo=$0 branch=$2\"; echo \"$3\"", None),
+            tx,
+            Arc::new(Notify::new()),
+        );
+        let mut ext = external("hosted:r1", "hosted", State::Done, Some("feat/x"));
+        ext.origin.repo_full = "o/api".into();
+        ext.prompt = "add rate limiting".into();
+        ext.summary = Some("Added a limiter; which window do you want?".into());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('3'));
+        app.agent_sel = Some("hosted:r1".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.mode, Mode::Compose(_)),
+            "a source with spawn can be messaged"
+        );
+        type_text(&mut app, "use a 60s window");
+        press(&mut app, KeyCode::Enter);
+        drain_until_done(&mut app, &mut rx).await;
+        let run = app.agents.iter().find(|a| !a.external).unwrap();
+        assert!(run.archived && run.transient);
+        let log = std::fs::read_to_string(&run.log).unwrap();
+        assert!(log.contains("repo=o/api branch=feat/x"), "{log}");
+        assert!(log.contains("Earlier task: add rate limiting"), "{log}");
+        assert!(log.contains("Its last report:\nAdded a limiter"), "{log}");
+        assert!(log.contains("My message: use a 60s window"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_source_with_a_resume_command_is_resumed_without_a_directory() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            hosted_config(
+                "echo spawned",
+                Some(&[
+                    "sh",
+                    "-c",
+                    "echo \"resumed $0: $1\"",
+                    "{session}",
+                    "{prompt}",
+                ]),
+            ),
+            tx,
+            Arc::new(Notify::new()),
+        );
+        let mut ext = external("hosted:r9", "hosted", State::NeedsInput, None);
+        ext.session = Some("r9".into());
+        ext.cwd = Some(std::path::PathBuf::new());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('3'));
+        app.agent_sel = Some("hosted:r9".into());
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "yes");
+        press(&mut app, KeyCode::Enter);
+        drain_until_done(&mut app, &mut rx).await;
+        let run = app.agents.iter().find(|a| !a.external).unwrap();
+        let log = std::fs::read_to_string(&run.log).unwrap();
+        assert!(log.contains("resumed r9: yes"), "{log}");
     }
 
     #[tokio::test]

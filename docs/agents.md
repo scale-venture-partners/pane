@@ -89,6 +89,26 @@ Each element is an object with `id`, `name`, `state` (`working`, `blocked`, `don
 "text": ...}`). `repo` and `branch` attach a run to the PR whose head branch it is working on.
 The command runs every 45 seconds with no shell; a non-zero exit is shown in the status bar.
 
+A source can also start and message runs:
+
+```toml
+[sources.runs]
+command = ["my-cli", "runs", "--json"]
+backend = "mine"
+spawn = ["my-cli", "run", "--repo", "{repo}", "--no-wait", "{prompt}"]
+resume = ["my-cli", "send", "{session}", "{prompt}"]   # optional
+```
+
+`spawn` makes the source one of the agents the prompt editor offers. It runs in a temporary
+directory, with no checkout or worktree, because the work happens elsewhere. `{prompt}` is the
+task with the PR or issue as context; `{repo}` (`owner/name`), `{branch}` (a PR's head branch),
+`{url}` and `{number}` are replaced too. Put them in separate arguments and read them as
+positional parameters when going through a shell (`sh -c '...' {repo} {prompt}`), so none of them
+can inject commands. Messaging one of its runs uses `resume` when there is one (`{session}` is the
+run's id); without it pane runs `spawn` again with a follow-up prompt that carries the run's
+task, its last report and your message. Pane's own record of such a run is hidden once the command
+returns, because the source's list shows the run.
+
 ## Keys
 
 | Key | Where | Meaning |

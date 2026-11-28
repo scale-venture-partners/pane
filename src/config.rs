@@ -21,6 +21,12 @@ pub struct AgentCmd {
 #[serde(deny_unknown_fields)]
 pub struct SourceCmd {
     pub command: Vec<String>,
+    /// Starts a new run there: `{prompt}`, `{repo}` (`owner/name`), `{branch}`, `{url}` and
+    /// `{number}` are replaced. With it, the source also appears as an agent to start.
+    pub spawn: Option<Vec<String>>,
+    /// Sends `{prompt}` to the existing run `{session}`. Without it, a message starts a follow-up
+    /// with `spawn`.
+    pub resume: Option<Vec<String>>,
     /// Name shown on its rows and used for the two-letter tag; defaults to the source's name.
     pub backend: Option<String>,
 }
@@ -132,6 +138,9 @@ impl Config {
         if let Some(c) = self.agents.get(name) {
             return Some(c.command.clone());
         }
+        if let Some(spawn) = self.source_named(name).and_then(|s| s.spawn.clone()) {
+            return Some(spawn);
+        }
         let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         match name {
             "claude" => {
@@ -150,6 +159,9 @@ impl Config {
         if let Some(r) = self.agents.get(name).and_then(|c| c.resume.clone()) {
             return Some(r);
         }
+        if let Some(src) = self.source_named(name) {
+            return src.resume.clone();
+        }
         let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         match name {
             "claude" => {
@@ -164,10 +176,30 @@ impl Config {
         }
     }
 
+    /// The source whose rows are labelled `name`.
+    fn source_named(&self, name: &str) -> Option<&SourceCmd> {
+        self.sources
+            .iter()
+            .find(|(key, s)| s.backend.as_deref().unwrap_or(key) == name)
+            .map(|(_, s)| s)
+    }
+
+    /// A backend that runs elsewhere (a source's `spawn`): there is no local checkout or worktree.
+    pub fn is_remote(&self, name: &str) -> bool {
+        !self.agents.contains_key(name)
+            && self.source_named(name).is_some_and(|s| s.spawn.is_some())
+    }
+
     /// Names of every usable backend, for messages.
     pub fn backend_names(&self) -> Vec<String> {
         let mut v: Vec<String> = ["claude", "codex", "pi"].map(String::from).to_vec();
         v.extend(self.agents.keys().cloned());
+        v.extend(
+            self.sources
+                .iter()
+                .filter(|(_, s)| s.spawn.is_some())
+                .map(|(k, s)| s.backend.clone().unwrap_or_else(|| k.clone())),
+        );
         v.sort();
         v.dedup();
         v
@@ -187,6 +219,12 @@ impl Config {
         }
         if let Some((name, _)) = self.sources.iter().find(|(_, s)| s.command.is_empty()) {
             bail!("sources.{name}.command must not be empty");
+        }
+        if let Some((name, _)) = self.sources.iter().find(|(_, s)| {
+            s.spawn.as_ref().is_some_and(Vec::is_empty)
+                || s.resume.as_ref().is_some_and(Vec::is_empty)
+        }) {
+            bail!("sources.{name}.spawn and resume must not be empty");
         }
         if self.import_days == 0 {
             bail!("import_days must be at least 1");
@@ -385,6 +423,23 @@ mod tests {
         c.validate().unwrap();
         assert_eq!(c.sources["runs"].backend.as_deref(), Some("mine"));
         let bad: Config = toml::from_str("[sources.x]\ncommand = []").unwrap();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn a_source_with_spawn_is_a_remote_backend_and_without_it_is_not() {
+        let c: Config = toml::from_str(
+            "[sources.runs]\ncommand = [\"l\"]\nbackend = \"hosted\"\nspawn = [\"s\", \"{prompt}\"]\nresume = [\"r\", \"{session}\"]\n[sources.plain]\ncommand = [\"p\"]",
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.backend("hosted").unwrap(), ["s", "{prompt}"]);
+        assert!(c.is_remote("hosted"));
+        assert_eq!(c.resume_command("hosted").unwrap()[0], "r");
+        assert!(c.backend_names().contains(&"hosted".to_string()));
+        assert!(c.backend("plain").is_none());
+        assert!(!c.is_remote("plain") && !c.is_remote("claude"));
+        let bad: Config = toml::from_str("[sources.x]\ncommand = [\"l\"]\nspawn = []").unwrap();
         assert!(bad.validate().is_err());
     }
 }
