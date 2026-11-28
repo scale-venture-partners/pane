@@ -68,9 +68,18 @@ An agent that ends with `needs input:` stops. Pressing `s` starts a new run for 
 whose prompt carries the original task, the agent's last report and your answer. That works on
 every backend because it needs no session resume.
 
+## Known gaps
+
+- A run that outlived pane is finalized when pane reattaches, but its worktree is not cleaned up.
+- A running agent's live output is not shown; read its log.
+- Pull requests from forks fail at the worktree step, because the head branch is not on `origin`.
+- There is no bulk dismiss for the Done group.
+- Only the `claude` preset has been run end to end against a real CLI.
+
 ## Phase 2 (not built)
 
 - A JSON-lines adapter protocol over stdio, or the Agent Client Protocol, for backends that can
   report structured state, stream output, resume sessions and ask questions mid-run.
 - Importing sessions that were started outside pane.
+- Giving backends a way to write their final message to a file pane names (codex has `--output-last-message`), so the log can stay a raw transcript.
 - Posting an agent's summary as a PR comment.

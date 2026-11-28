@@ -191,8 +191,16 @@ impl Agent {
                 self.error = Some("stopped".into());
                 State::Failed
             }
-            (Some(c), _) if c != 0 => {
-                self.error = Some(format!("exited with code {c}"));
+            (Some(c), r) if c != 0 => {
+                let last = self
+                    .summary
+                    .as_deref()
+                    .filter(|_| r.is_none())
+                    .and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()));
+                self.error = Some(match last {
+                    Some(l) => format!("exited with code {c}: {}", l.trim()),
+                    None => format!("exited with code {c}"),
+                });
                 State::Failed
             }
             (_, Some(Report::NeedsInput)) => State::NeedsInput,
@@ -361,6 +369,12 @@ mod tests {
         let b = finished_with("result: ok", Some(2));
         assert_eq!(b.state, State::Failed);
         assert_eq!(b.error.as_deref(), Some("exited with code 2"));
+        let c = finished_with("starting\nERROR: model not found\n", Some(1));
+        assert_eq!(
+            c.error.as_deref(),
+            Some("exited with code 1: ERROR: model not found"),
+            "a crash with no report shows the last line of output"
+        );
     }
 
     #[test]
