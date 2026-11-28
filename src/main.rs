@@ -11,11 +11,14 @@ mod gh;
 mod markdown;
 mod runner;
 mod stack;
+mod textarea;
 mod ui;
 
 use anyhow::Result;
 use app::{App, Msg};
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use std::io::stdout;
@@ -122,18 +125,19 @@ async fn main() -> Result<()> {
         app.load_demo();
     } else {
         app.load_agents();
+        app.load_layout();
     }
     let mut terminal = ratatui::init();
     let panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(stdout(), DisableMouseCapture);
+        let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
         panic_hook(info);
     }));
-    execute!(stdout(), EnableMouseCapture)?;
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
 
     let result = run(&mut terminal, &mut app, &mut rx).await;
 
-    execute!(stdout(), DisableMouseCapture)?;
+    execute!(stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::restore();
     result
 }

@@ -1,17 +1,63 @@
 //! Agents inside the app: the inbox, cross-navigation with PRs and issues, and dispatch.
 
-use super::{App, Mode, Msg, Tab, CLAUDE_REFRESH_AT};
+use super::{App, Mode, Msg, Pane, Tab, CLAUDE_REFRESH_AT};
 use crate::agents::{self, Agent, Group, Origin, State};
 use crate::gh::{Item, Kind};
 use crate::runner;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use crate::textarea::TextArea;
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Position;
 use ratatui::style::Color;
 use std::time::Duration;
 
-/// What ended a line of text entry.
-pub enum Entry {
-    Enter(String),
-    Cancel,
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Target {
+    New,
+    /// Answer to the agent with this id.
+    Answer(String),
+}
+
+/// The prompt editor: a multi-line text area and the backends to run it on.
+pub struct Compose {
+    pub area: TextArea,
+    pub target: Target,
+    pub title: String,
+    pub backends: Vec<String>,
+    pub chosen: Vec<bool>,
+}
+
+impl Compose {
+    pub fn chosen_names(&self) -> Vec<String> {
+        self.backends
+            .iter()
+            .zip(&self.chosen)
+            .filter(|(_, c)| **c)
+            .map(|(b, _)| b.clone())
+            .collect()
+    }
+
+    /// Steps through each backend alone, then all of them together.
+    pub fn cycle(&mut self, forward: bool) {
+        let n = self.backends.len();
+        if n == 0 {
+            return;
+        }
+        let on = self.chosen.iter().filter(|c| **c).count();
+        let pos = match (on, self.chosen.iter().position(|c| *c)) {
+            (1, Some(i)) => i,
+            _ => n,
+        };
+        let next = if forward {
+            (pos + 1) % (n + 1)
+        } else {
+            (pos + n) % (n + 1)
+        };
+        for (i, c) in self.chosen.iter_mut().enumerate() {
+            *c = next == n || i == next;
+        }
+    }
 }
 
 impl App {
@@ -158,17 +204,14 @@ impl App {
             Kind::Pr => Tab::Prs,
             Kind::Issue => Tab::Issues,
         };
-        if self.agents_column {
-            self.detail_open = true;
-        }
         self.select(Some(item.id));
     }
 
     /// `g`: from an agent to its PR or issue, from a PR or issue to its agent.
     pub fn go_linked(&mut self) {
-        if self.focus_agents {
+        if self.pane == Pane::Agents {
             self.follow_agent();
-            self.focus_agents = false;
+            self.pane = Pane::List;
             self.open_detail();
             return;
         }
@@ -184,7 +227,7 @@ impl App {
             .map(|a| a.id.clone());
         match pick {
             Some(id) => {
-                self.focus_agents = true;
+                self.pane = Pane::Agents;
                 self.agent_sel = Some(id);
             }
             None => self.set_status(
@@ -212,14 +255,14 @@ impl App {
             .as_ref()
             .and_then(|s| waiting.iter().position(|w| w == s))
             .map_or(0, |p| (p + 1) % waiting.len());
-        self.focus_agents = true;
+        self.pane = Pane::Agents;
         self.select_agent(waiting[at].clone());
     }
 
     /// The item a new agent would work on: the selected agent's own item in the agents column,
     /// else the selected PR or issue.
     pub fn dispatch_item(&self) -> Option<Item> {
-        if self.focus_agents {
+        if self.pane == Pane::Agents {
             let a = self.selected_agent()?;
             self.item_by_id(&a.origin.item_id).cloned()
         } else {
@@ -227,15 +270,45 @@ impl App {
         }
     }
 
-    /// Opens the prompt editor prefilled with `prefill`; Enter then runs it. A leading `@name`
-    /// picks the backend.
+    /// Backends that can run here: the configured default, any defined in the config, and the
+    /// presets whose program is on `PATH`.
+    pub fn installed_backends(&self) -> Vec<String> {
+        self.cfg
+            .backend_names()
+            .into_iter()
+            .filter(|n| {
+                *n == self.cfg.agent
+                    || self.cfg.agents.contains_key(n)
+                    || self
+                        .cfg
+                        .backend(n)
+                        .and_then(|c| c.first().cloned())
+                        .is_some_and(|p| runner::on_path(&p))
+            })
+            .collect()
+    }
+
+    /// Opens the prompt editor prefilled with `prefill`; with nothing to prefill it offers the last
+    /// cancelled draft. A leading `@name` picks the backend.
     pub fn edit_agent_prompt(&mut self, prefill: String) {
         match self.dispatch_item() {
             None => self.set_status("select a PR or issue first", true),
             Some(i) if i.gone.is_some() => self.set_status("no longer open: nothing to do", true),
-            Some(_) => {
-                self.input = prefill;
-                self.mode = Mode::Agent;
+            Some(item) => {
+                let backends = self.installed_backends();
+                let chosen = backends.iter().map(|b| *b == self.cfg.agent).collect();
+                let text = if prefill.is_empty() {
+                    self.draft.take().unwrap_or_default()
+                } else {
+                    prefill
+                };
+                self.mode = Mode::Compose(Box::new(Compose {
+                    area: TextArea::with_text(&text),
+                    target: Target::New,
+                    title: format!("New agent on {}#{}", item.repo, item.number),
+                    backends,
+                    chosen,
+                }));
             }
         }
     }
@@ -252,23 +325,26 @@ impl App {
         }
     }
 
-    pub fn start_agent(&mut self, input: String) {
+    /// Starts one run per backend on the same item and task; returns how many started.
+    pub fn start_agents(&mut self, task: String, backends: Vec<String>) -> usize {
         if self.demo {
             self.set_status("demo mode: agents are disabled", true);
-            return;
-        }
-        let (backend, task) = self.split_backend(&input);
-        if task.is_empty() {
-            self.set_status("write a task for the agent", true);
-            return;
+            return 0;
         }
         let Some(item) = self.dispatch_item() else {
             self.set_status("its PR or issue is no longer listed", true);
-            return;
+            return 0;
         };
-        if self.spawn_agent(item, backend, task.clone(), task) && !self.focus_agents {
+        let mut started = 0;
+        for backend in backends {
+            if self.spawn_agent(item.clone(), backend, task.clone(), task.clone()) {
+                started += 1;
+            }
+        }
+        if started > 0 && self.pane != Pane::Agents {
             self.open_detail();
         }
+        started
     }
 
     /// Starts a run. `shown` is what the list displays; `task` is what the agent is asked.
@@ -283,9 +359,9 @@ impl App {
             );
             return false;
         };
-        if self.is_busy(&item.id) {
+        if self.backend_busy(&item.id, &backend) {
             let what = if item.kind == Kind::Pr { "PR" } else { "issue" };
-            self.set_status(format!("an agent is already running on this {what}"), true);
+            self.set_status(format!("{backend} is already running on this {what}"), true);
             return false;
         }
         let id = agents::new_id();
@@ -324,6 +400,13 @@ impl App {
             let _ = tx.send(Msg::AgentDone(id, r));
         });
         true
+    }
+
+    /// A run of this backend started from pane is working on the item.
+    fn backend_busy(&self, item_id: &str, backend: &str) -> bool {
+        self.agents
+            .iter()
+            .any(|a| a.is_running() && a.origin.item_id == item_id && a.backend == backend)
     }
 
     fn persist(&mut self, id: &str) {
@@ -430,7 +513,7 @@ impl App {
 
     /// `s`: answer an agent that is waiting for input.
     pub fn edit_answer(&mut self) {
-        let id = if self.focus_agents {
+        let id = if self.pane == Pane::Agents {
             self.selected_agent().map(|a| a.id.clone())
         } else {
             self.selected_item().and_then(|i| {
@@ -442,8 +525,13 @@ impl App {
         };
         match id.and_then(|id| self.agents.iter().find(|a| a.id == id)) {
             Some(a) if a.state == State::NeedsInput => {
-                self.input.clear();
-                self.mode = Mode::Answer(a.id.clone());
+                self.mode = Mode::Compose(Box::new(Compose {
+                    area: TextArea::default(),
+                    target: Target::Answer(a.id.clone()),
+                    title: format!("Answer {} on {}", a.backend, a.origin.label()),
+                    backends: vec![a.backend.clone()],
+                    chosen: vec![true],
+                }));
             }
             _ => self.set_status("no agent here is waiting for input", true),
         }
@@ -514,44 +602,110 @@ impl App {
         }
     }
 
-    /// Line editing shared by the prompt and answer modes.
-    fn edit_text(&mut self, k: KeyEvent) -> Option<Entry> {
-        match k.code {
-            KeyCode::Esc => {
-                self.input.clear();
-                self.mode = Mode::Normal;
-                Some(Entry::Cancel)
-            }
-            KeyCode::Enter => {
-                self.mode = Mode::Normal;
-                Some(Entry::Enter(std::mem::take(&mut self.input)))
-            }
-            KeyCode::Backspace => {
-                self.input.pop();
-                None
-            }
-            KeyCode::Char(c) => {
-                self.input.push(c);
-                None
-            }
-            _ => None,
-        }
-    }
-
-    pub fn on_key_agent(&mut self, k: KeyEvent) {
-        if let Some(Entry::Enter(text)) = self.edit_text(k) {
-            self.start_agent(text);
-        }
-    }
-
-    pub fn on_key_answer(&mut self, k: KeyEvent) {
-        let Mode::Answer(id) = std::mem::replace(&mut self.mode, Mode::Normal) else {
+    pub fn on_key_compose(&mut self, k: KeyEvent) {
+        let Mode::Compose(mut c) = std::mem::replace(&mut self.mode, Mode::Normal) else {
             return;
         };
-        self.mode = Mode::Answer(id.clone());
-        if let Some(Entry::Enter(text)) = self.edit_text(k) {
-            if !text.trim().is_empty() {
-                self.answer_agent(id, text.trim().to_string());
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let is_new = c.target == Target::New;
+        match k.code {
+            KeyCode::Esc => {
+                if is_new && !c.area.is_blank() {
+                    self.draft = Some(c.area.text());
+                }
+                return;
+            }
+            KeyCode::Enter if alt || shift => c.area.insert('\n'),
+            KeyCode::Enter if c.area.before_cursor() == Some('\\') => {
+                c.area.backspace();
+                c.area.insert('\n');
+            }
+            KeyCode::Enter => match self.submit_compose(c) {
+                Some(keep) => c = keep,
+                None => return,
+            },
+            KeyCode::Tab if is_new => c.cycle(true),
+            KeyCode::BackTab if is_new => c.cycle(false),
+            KeyCode::Left if alt || ctrl => c.area.word_left(),
+            KeyCode::Right if alt || ctrl => c.area.word_right(),
+            KeyCode::Left => c.area.left(),
+            KeyCode::Right => c.area.right(),
+            KeyCode::Up => c.area.up(),
+            KeyCode::Down => c.area.down(),
+            KeyCode::Home => c.area.home(),
+            KeyCode::End => c.area.end(),
+            KeyCode::Backspace if alt => c.area.delete_word(),
+            KeyCode::Backspace => c.area.backspace(),
+            KeyCode::Delete => c.area.delete(),
+            KeyCode::Char('a') if ctrl => c.area.home(),
+            KeyCode::Char('e') if ctrl => c.area.end(),
+            KeyCode::Char('u') if ctrl => c.area.delete_to_line_start(),
+            KeyCode::Char('w') if ctrl => c.area.delete_word(),
+            KeyCode::Char('b') if alt => c.area.word_left(),
+            KeyCode::Char('f') if alt => c.area.word_right(),
+            KeyCode::Char(ch) if !ctrl && !alt => c.area.insert(ch),
+            _ => {}
+        }
+        self.mode = Mode::Compose(c);
+    }
+
+    /// Runs the composed prompt. Returns the editor when nothing could start, so the text is kept.
+    fn submit_compose(&mut self, c: Box<Compose>) -> Option<Box<Compose>> {
+        let text = c.area.text();
+        let task = text.trim().to_string();
+        if task.is_empty() {
+            self.set_status("write a task for the agent", true);
+            return Some(c);
+        }
+        match c.target.clone() {
+            Target::New => {
+                let (backends, task) = if task.starts_with('@') {
+                    let (b, t) = self.split_backend(&task);
+                    (vec![b], t)
+                } else {
+                    (c.chosen_names(), task)
+                };
+                if backends.is_empty() {
+                    self.set_status("choose at least one agent (tab)", true);
+                    return Some(c);
+                }
+                if task.is_empty() {
+                    self.set_status("write a task for the agent", true);
+                    return Some(c);
+                }
+                if self.start_agents(task, backends) == 0 {
+                    self.draft = Some(text);
+                }
+                None
+            }
+            Target::Answer(id) => {
+                self.answer_agent(id, task);
+                None
+            }
+        }
+    }
+
+    /// Clicking a backend chip in the prompt editor toggles it.
+    pub fn on_mouse_compose(&mut self, m: MouseEvent) {
+        let MouseEventKind::Down(MouseButton::Left) = m.kind else {
+            return;
+        };
+        let pos = Position {
+            x: m.column,
+            y: m.row,
+        };
+        let hit = self
+            .compose_chips
+            .iter()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, i)| *i);
+        if let (Some(i), Mode::Compose(c)) = (hit, &mut self.mode) {
+            if c.target == Target::New {
+                if let Some(on) = c.chosen.get_mut(i) {
+                    *on = !*on;
+                }
             }
         }
     }

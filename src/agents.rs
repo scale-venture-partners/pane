@@ -28,6 +28,15 @@ pub struct Origin {
 }
 
 impl Origin {
+    /// `repo#12`, or just the repo when the run is not tied to a PR or issue.
+    pub fn label(&self) -> String {
+        if self.number > 0 {
+            format!("{}#{}", self.repo, self.number)
+        } else {
+            self.repo.clone()
+        }
+    }
+
     pub fn of(item: &Item) -> Self {
         Self {
             item_id: item.id.clone(),

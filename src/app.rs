@@ -1,5 +1,7 @@
 mod dispatch;
 
+pub use dispatch::Target;
+
 use crate::agents::Agent;
 use crate::config::Config;
 use crate::gh::{self, ActionReq, Detail, Item, Op, Snapshot};
@@ -52,6 +54,21 @@ pub enum Msg {
     AgentGone(String),
 }
 
+/// Which of the three columns has the keyboard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pane {
+    Agents,
+    List,
+    Detail,
+}
+
+/// A column border being dragged with the mouse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Divider {
+    Agents,
+    List,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Prs,
@@ -63,10 +80,8 @@ pub enum Mode {
     Filter,
     Comment,
     Confirm(Op),
-    /// Editing the prompt for a new agent run.
-    Agent,
-    /// Answering the agent with this id.
-    Answer(String),
+    /// The prompt editor for a new agent run, or for an answer to one.
+    Compose(Box<dispatch::Compose>),
     /// Confirming a stop of the agent with this id.
     StopAgent(String),
     Help,
@@ -120,8 +135,20 @@ pub struct App {
     /// The selected item after it left the open list; kept on screen until you move off it.
     pub ghost: Option<Item>,
     pub agents: Vec<Agent>,
-    /// Keys act on the agents column rather than the PR and issue list.
-    pub focus_agents: bool,
+    pub pane: Pane,
+    /// Width of the agents column; `None` picks one from the terminal width.
+    /// The last prompt that was cancelled with text in it, offered again next time.
+    pub draft: Option<String>,
+    pub compose_chips: Vec<(Rect, usize)>,
+    pub agents_width: Option<u16>,
+    /// Share of the space right of the agents column that the list takes, in percent.
+    pub list_pct: u16,
+    pub detail_area: Rect,
+    pub body_area: Rect,
+    pub main_area: Rect,
+    pub div_agents: Rect,
+    pub div_list: Rect,
+    drag: Option<Divider>,
     pub agent_sel: Option<String>,
     pub agent_state: ListState,
     pub agent_row_ids: Vec<Option<String>>,
@@ -190,7 +217,7 @@ impl App {
             selected: None,
             list_state: ListState::default(),
             row_ids: vec![],
-            detail_open: false,
+            detail_open: true,
             detail_scroll: 0,
             details: HashMap::new(),
             detail_err: HashMap::new(),
@@ -203,7 +230,17 @@ impl App {
             file_rows: vec![],
             ghost: None,
             agents: vec![],
-            focus_agents: false,
+            pane: Pane::List,
+            draft: None,
+            compose_chips: vec![],
+            agents_width: None,
+            list_pct: 45,
+            detail_area: Rect::default(),
+            body_area: Rect::default(),
+            main_area: Rect::default(),
+            div_agents: Rect::default(),
+            div_list: Rect::default(),
+            drag: None,
             agent_sel: None,
             agent_state: ListState::default(),
             agent_row_ids: vec![],
@@ -253,13 +290,6 @@ impl App {
 
     pub fn running_count(&self) -> usize {
         self.agents.iter().filter(|a| a.is_running()).count()
-    }
-
-    /// An agent is working on this item, so another must not start on it.
-    pub fn is_busy(&self, item_id: &str) -> bool {
-        self.agents
-            .iter()
-            .any(|a| a.is_running() && a.origin.item_id == item_id)
     }
 
     /// Why `item` must not be merged yet, or `None` if it may be. A PR into the default branch
@@ -506,19 +536,79 @@ impl App {
     }
 
     fn focus_agent_list(&mut self) {
-        self.focus_agents = true;
+        self.pane = Pane::Agents;
         self.ensure_agent_selection();
     }
 
     fn switch_tab(&mut self, tab: Tab) {
-        self.focus_agents = false;
+        self.pane = Pane::List;
         if self.tab != tab {
             self.drop_ghost_unless(None);
             self.tab = tab;
             self.selected = None;
-            self.detail_open = false;
             self.ensure_selection();
         }
+    }
+
+    /// One column to the left; the agents column is the edge.
+    fn pane_left(&mut self) {
+        match self.pane {
+            Pane::Detail => self.pane = Pane::List,
+            Pane::List => self.focus_agent_list(),
+            Pane::Agents => {}
+        }
+    }
+
+    /// One column to the right; from an agent this goes to its PR or issue.
+    fn pane_right(&mut self) {
+        match self.pane {
+            Pane::Agents => self.go_linked(),
+            Pane::List if self.selected.is_some() => self.pane = Pane::Detail,
+            _ => {}
+        }
+    }
+
+    /// Grows or shrinks the focused column. The detail column takes its space from the list.
+    fn resize(&mut self, grow: bool) {
+        let sign: i32 = if grow { 1 } else { -1 };
+        match self.pane {
+            Pane::Agents => {
+                let cur = i32::from(self.agent_area.width) + 2;
+                self.agents_width = Some((cur + 4 * sign).clamp(24, 120) as u16);
+            }
+            Pane::List => self.list_pct = (self.list_pct as i32 + 5 * sign).clamp(15, 85) as u16,
+            Pane::Detail => self.list_pct = (self.list_pct as i32 - 5 * sign).clamp(15, 85) as u16,
+        }
+        self.save_layout();
+    }
+
+    fn layout_file() -> std::path::PathBuf {
+        runner::state_dir().join("layout.json")
+    }
+
+    pub fn load_layout(&mut self) {
+        let Ok(text) = std::fs::read_to_string(Self::layout_file()) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        self.agents_width = v["agents_width"].as_u64().map(|w| w.clamp(24, 120) as u16);
+        if let Some(p) = v["list_pct"].as_u64() {
+            self.list_pct = p.clamp(15, 85) as u16;
+        }
+    }
+
+    fn save_layout(&self) {
+        if !self.persist_agents {
+            return;
+        }
+        let v = serde_json::json!({ "agents_width": self.agents_width, "list_pct": self.list_pct });
+        let file = Self::layout_file();
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, v.to_string());
     }
 
     /// Returns whether the screen needs redrawing.
@@ -527,6 +617,7 @@ impl App {
         match msg {
             Msg::Term(Event::Key(k)) if k.kind == KeyEventKind::Press => self.on_key(k),
             Msg::Term(Event::Mouse(m)) => self.on_mouse(m),
+            Msg::Term(Event::Paste(text)) => self.on_paste(text),
             Msg::Term(_) | Msg::Tick => {
                 self.frame = self.frame.wrapping_add(1);
                 if self
@@ -791,6 +882,10 @@ impl App {
     }
 
     fn on_mouse(&mut self, m: MouseEvent) {
+        if matches!(self.mode, Mode::Compose(_)) {
+            self.on_mouse_compose(m);
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
@@ -799,36 +894,11 @@ impl App {
             y: m.row,
         };
         match m.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(url) = self.check_url_at(pos) {
-                    self.open_link(&url);
-                } else if self.tab_areas[0].contains(pos) {
-                    self.switch_tab(Tab::Prs);
-                } else if self.tab_areas[1].contains(pos) {
-                    self.switch_tab(Tab::Issues);
-                } else if self.tab_areas[2].contains(pos) {
-                    self.focus_agent_list();
-                } else if self.agent_area.contains(pos) && (self.agents_column || self.focus_agents)
-                {
-                    let row = self.agent_state.offset() + (pos.y - self.agent_area.y) as usize;
-                    if let Some(Some(id)) = self.agent_row_ids.get(row).cloned() {
-                        let again = self.agent_sel.as_deref() == Some(id.as_str());
-                        self.focus_agents = true;
-                        self.select_agent(id);
-                        if again || !self.agents_column {
-                            self.go_linked();
-                        }
-                    }
-                } else if self.list_area.contains(pos) && (self.wide || !self.detail_open) {
-                    let row = self.list_state.offset() + (pos.y - self.list_area.y) as usize;
-                    if let Some(Some(id)) = self.row_ids.get(row).cloned() {
-                        let again = self.selected.as_deref() == Some(id.as_str());
-                        self.focus_agents = false;
-                        self.select(Some(id));
-                        if self.wide || again {
-                            self.open_detail();
-                        }
-                    }
+            MouseEventKind::Down(MouseButton::Left) => self.on_click(pos),
+            MouseEventKind::Drag(MouseButton::Left) => self.on_drag(pos),
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.drag.take().is_some() {
+                    self.save_layout();
                 }
             }
             MouseEventKind::ScrollDown => self.scroll(pos, 3),
@@ -837,17 +907,66 @@ impl App {
         }
     }
 
+    fn on_click(&mut self, pos: Position) {
+        if self.div_agents.contains(pos) && self.agents_column {
+            self.drag = Some(Divider::Agents);
+        } else if self.div_list.contains(pos) && self.agents_column {
+            self.drag = Some(Divider::List);
+        } else if let Some(url) = self.check_url_at(pos) {
+            self.open_link(&url);
+        } else if self.tab_areas[0].contains(pos) {
+            self.switch_tab(Tab::Prs);
+        } else if self.tab_areas[1].contains(pos) {
+            self.switch_tab(Tab::Issues);
+        } else if self.tab_areas[2].contains(pos) {
+            self.focus_agent_list();
+        } else if self.agent_area.contains(pos) {
+            let row = self.agent_state.offset() + (pos.y - self.agent_area.y) as usize;
+            if let Some(Some(id)) = self.agent_row_ids.get(row).cloned() {
+                self.pane = Pane::Agents;
+                self.select_agent(id);
+            }
+        } else if self.list_area.contains(pos) {
+            let row = self.list_state.offset() + (pos.y - self.list_area.y) as usize;
+            if let Some(Some(id)) = self.row_ids.get(row).cloned() {
+                self.pane = Pane::List;
+                self.select(Some(id));
+            }
+        } else if self.detail_area.contains(pos) {
+            self.pane = Pane::Detail;
+        }
+    }
+
+    fn on_drag(&mut self, pos: Position) {
+        match self.drag {
+            Some(Divider::Agents) => {
+                let w = pos.x.saturating_sub(self.body_area.x) + 1;
+                self.agents_width = Some(w.clamp(24, (self.body_area.width * 6 / 10).max(24)));
+            }
+            Some(Divider::List) if self.main_area.width > 0 => {
+                let w = u32::from(pos.x.saturating_sub(self.main_area.x) + 1);
+                let pct = w * 100 / u32::from(self.main_area.width);
+                self.list_pct = pct.clamp(15, 85) as u16;
+            }
+            _ => {}
+        }
+    }
+
     fn scroll(&mut self, pos: Position, delta: i32) {
-        if self.detail_open && (!self.wide || !self.list_area.contains(pos)) {
+        let step = delta.signum() as isize;
+        if self.detail_area.contains(pos) || (!self.agents_column && self.pane == Pane::Detail) {
             self.detail_scroll = (self.detail_scroll as i32 + delta).max(0) as u16;
+        } else if self.agent_area.contains(pos)
+            || (!self.agents_column && self.pane == Pane::Agents)
+        {
+            self.move_agent_selection(step);
         } else {
-            self.move_selection(delta.signum() as isize);
+            self.move_selection(step);
         }
     }
 
     fn open_detail(&mut self) {
         if self.selected.is_some() {
-            self.detail_open = true;
             self.detail_scroll = 0;
             self.ensure_detail();
         }
@@ -863,8 +982,7 @@ impl App {
             Mode::Filter => self.on_key_filter(k),
             Mode::Comment => self.on_key_comment(k),
             Mode::Confirm(_) => self.on_key_confirm(k),
-            Mode::Agent => self.on_key_agent(k),
-            Mode::Answer(_) => self.on_key_answer(k),
+            Mode::Compose(_) => self.on_key_compose(k),
             Mode::StopAgent(_) => self.on_key_stop(k),
             Mode::Help => self.mode = Mode::Normal,
         }
@@ -981,13 +1099,7 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Tab | KeyCode::BackTab => {
-                if self.focus_agents {
-                    self.switch_tab(Tab::Prs)
-                } else if is_pr {
-                    self.switch_tab(Tab::Issues)
-                } else {
-                    self.focus_agent_list()
-                }
+                self.switch_tab(if is_pr { Tab::Issues } else { Tab::Prs })
             }
             KeyCode::Char('1') => self.switch_tab(Tab::Prs),
             KeyCode::Char('2') => self.switch_tab(Tab::Issues),
@@ -997,34 +1109,31 @@ impl App {
             KeyCode::Home => self.move_focused(isize::MIN / 2),
             KeyCode::End => self.move_focused(isize::MAX / 2),
             KeyCode::PageDown | KeyCode::Char(' ') => {
-                if self.detail_open {
+                if self.pane == Pane::Detail {
                     self.detail_scroll = self.detail_scroll.saturating_add(10);
                 } else {
-                    self.move_selection(page);
+                    self.move_focused(page);
                 }
             }
             KeyCode::PageUp | KeyCode::Char('b') => {
-                if self.detail_open {
+                if self.pane == Pane::Detail {
                     self.detail_scroll = self.detail_scroll.saturating_sub(10);
                 } else {
-                    self.move_selection(-page);
+                    self.move_focused(-page);
                 }
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                if self.focus_agents {
-                    self.go_linked();
-                } else {
-                    self.open_detail();
-                }
-            }
-            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
-                if self.detail_open {
-                    self.detail_open = false;
-                } else if !self.filter.is_empty() {
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.pane_right(),
+            KeyCode::Left | KeyCode::Char('h') => self.pane_left(),
+            KeyCode::Esc => {
+                if !self.filter.is_empty() {
                     self.filter.clear();
                     self.ensure_selection();
+                } else if self.pane == Pane::Detail {
+                    self.pane = Pane::List;
                 }
             }
+            KeyCode::Char('<') | KeyCode::Char(',') => self.resize(false),
+            KeyCode::Char('>') | KeyCode::Char('.') => self.resize(true),
             KeyCode::Char('u') | KeyCode::F(5) if !self.demo => {
                 self.loading = true;
                 self.refresh.notify_one();
@@ -1088,7 +1197,7 @@ impl App {
                     self.set_status("no unresolved CodeRabbit comments on this PR", true);
                 }
             }
-            KeyCode::Char('x') if self.focus_agents => self.end_agent(),
+            KeyCode::Char('x') if self.pane == Pane::Agents => self.end_agent(),
             KeyCode::Char('x') => self.confirm(Op::Close),
             KeyCode::Char('g') => self.go_linked(),
             KeyCode::Char('p') => self.jump_pending(),
@@ -1125,12 +1234,33 @@ impl App {
         }
     }
 
+    fn on_paste(&mut self, text: String) {
+        match &mut self.mode {
+            Mode::Compose(c) => c.area.insert_str(&text),
+            Mode::Filter => {
+                self.filter.push_str(&text.replace(['\n', '\r'], " "));
+                self.ensure_selection();
+            }
+            Mode::Comment => self.input.push_str(&text.replace('\r', "")),
+            _ => {}
+        }
+    }
+
     /// Moves the selection in whichever pane has focus.
     fn move_focused(&mut self, delta: isize) {
-        if self.focus_agents {
-            self.move_agent_selection(delta);
-        } else {
-            self.move_selection(delta);
+        match self.pane {
+            Pane::Agents => self.move_agent_selection(delta),
+            Pane::List => self.move_selection(delta),
+            Pane::Detail => {
+                self.detail_scroll = if delta < -1000 {
+                    0
+                } else if delta > 1000 {
+                    u16::MAX
+                } else {
+                    (i32::from(self.detail_scroll) + delta as i32).clamp(0, i32::from(u16::MAX))
+                        as u16
+                };
+            }
         }
     }
 
@@ -1223,6 +1353,29 @@ fn copy(text: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::agents::{Origin, State};
+
+    fn start(app: &mut App, input: &str) {
+        let (backend, task) = app.split_backend(input);
+        if task.is_empty() {
+            app.set_status("write a task for the agent", true);
+        } else {
+            app.start_agents(task, vec![backend]);
+        }
+    }
+
+    fn busy(app: &App, item_id: &str) -> bool {
+        app.agents
+            .iter()
+            .any(|a| a.is_running() && a.origin.item_id == item_id)
+    }
+
+    fn compose_text(app: &App) -> String {
+        match &app.mode {
+            Mode::Compose(c) => c.area.text(),
+            _ => panic!("the prompt editor is not open"),
+        }
+    }
+
     use crate::gh::{Ci, Kind};
     use chrono::{TimeZone, Utc};
 
@@ -1341,12 +1494,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enter_opens_and_esc_closes_detail() {
+    async fn enter_moves_to_the_details_and_esc_returns_to_the_list() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Enter);
-        assert!(app.detail_open);
+        assert_eq!(app.pane, Pane::Detail);
         press(&mut app, KeyCode::Esc);
-        assert!(!app.detail_open);
+        assert_eq!(app.pane, Pane::List);
+        assert!(app.detail_open, "the details never close");
     }
 
     #[tokio::test]
@@ -1491,8 +1645,8 @@ mod tests {
     async fn claude_key_prefills_prompt_and_esc_cancels() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('r'));
-        assert!(matches!(app.mode, Mode::Agent));
-        assert_eq!(app.input, Config::default().claude_prompt);
+        assert!(matches!(app.mode, Mode::Compose(_)));
+        assert_eq!(compose_text(&app), Config::default().claude_prompt);
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.mode, Mode::Normal));
         assert!(app.agents.is_empty());
@@ -1502,12 +1656,12 @@ mod tests {
     async fn claude_prompt_is_editable() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('r'));
-        for _ in 0..app.input.len() {
+        for _ in 0..compose_text(&app).chars().count() {
             press(&mut app, KeyCode::Backspace);
         }
         press(&mut app, KeyCode::Char('h'));
         press(&mut app, KeyCode::Char('i'));
-        assert_eq!(app.input, "hi");
+        assert_eq!(compose_text(&app), "hi");
     }
 
     #[tokio::test]
@@ -1521,7 +1675,7 @@ mod tests {
         app.demo = true;
         press(&mut app, KeyCode::Char('r'));
         assert!(
-            matches!(app.mode, Mode::Agent),
+            matches!(app.mode, Mode::Compose(_)),
             "demo mode still shows the prompt editor"
         );
         press(&mut app, KeyCode::Enter);
@@ -1556,17 +1710,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starting_an_agent_records_one_run_per_item_and_opens_details() {
+    async fn starting_an_agent_records_one_run_per_item() {
         let (mut app, mut rx) = no_checkout_app();
-        assert!(!app.detail_open);
-        app.start_agent("do it".into());
+        start(&mut app, "do it");
         assert!(app.detail_open, "the run is shown in the PR view");
         assert_eq!(app.running_count(), 1);
-        assert!(app.is_busy("a2"));
+        assert!(busy(&app, "a2"));
         assert_eq!(app.agents[0].prompt, "do it");
         assert_eq!(app.agents[0].backend, "claude");
 
-        app.start_agent("again".into());
+        start(&mut app, "again");
         assert_eq!(app.agents.len(), 1, "second start is refused");
         assert!(app.status.as_ref().is_some_and(|s| s.error));
 
@@ -1579,7 +1732,7 @@ mod tests {
             "no repo_roots, so the checkout lookup must fail"
         );
         app.update(Msg::AgentDone(id, r));
-        assert!(!app.is_busy("a2"));
+        assert!(!busy(&app, "a2"));
         assert_eq!(app.agents[0].state, State::Failed);
         assert!(app.agents[0].finished_at.is_some());
     }
@@ -1595,15 +1748,15 @@ mod tests {
             app.split_backend("fix it"),
             ("claude".into(), "fix it".into())
         );
-        app.start_agent("@pi go".into());
+        start(&mut app, "@pi go");
         assert_eq!(app.agents[0].backend, "pi");
         assert_eq!(app.agents[0].prompt, "go");
         press(&mut app, KeyCode::Char('j'));
-        app.start_agent("@nope go".into());
+        start(&mut app, "@nope go");
         assert_eq!(app.agents.len(), 1);
         let status = app.status.as_ref().unwrap();
         assert!(status.error && status.text.contains("known: claude, codex, pi"));
-        app.start_agent("@pi".into());
+        start(&mut app, "@pi");
         assert_eq!(app.agents.len(), 1, "an empty task is refused");
     }
 
@@ -1637,16 +1790,16 @@ mod tests {
     #[tokio::test]
     async fn different_items_can_run_at_once_and_a_finished_one_can_rerun() {
         let (mut app, _rx) = no_checkout_app();
-        app.start_agent("first".into());
+        start(&mut app, "first");
         press(&mut app, KeyCode::Char('j'));
-        app.start_agent("second".into());
+        start(&mut app, "second");
         assert_eq!(app.running_count(), 2);
 
         let first = app.agents[0].id.clone();
         app.update(Msg::AgentDone(first, Ok(outcome(0))));
         assert_eq!(app.running_count(), 1);
         press(&mut app, KeyCode::Char('k'));
-        app.start_agent("third".into());
+        start(&mut app, "third");
         assert_eq!(
             app.agents.len(),
             3,
@@ -1742,7 +1895,7 @@ mod tests {
     async fn moving_through_agents_moves_the_pr_pane_to_their_item() {
         let mut app = app_with_agents();
         press(&mut app, KeyCode::Char('3'));
-        assert!(app.focus_agents);
+        assert_eq!(app.pane, Pane::Agents);
         assert_eq!(app.agent_sel.as_deref(), Some("n1"));
         assert_eq!(app.selected.as_deref(), Some("a1"));
         assert!(app.detail_open, "the item opens beside the agents");
@@ -1754,21 +1907,97 @@ mod tests {
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.agent_sel.as_deref(), Some("r2"), "clamps at the end");
         press(&mut app, KeyCode::Char('1'));
-        assert!(!app.focus_agents);
+        assert_ne!(app.pane, Pane::Agents);
     }
 
     #[tokio::test]
-    async fn without_a_side_by_side_column_moving_does_not_open_details() {
+    async fn left_and_right_move_between_the_three_columns() {
         let mut app = app_with_agents();
-        app.agents_column = false;
-        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.pane, Pane::List);
+        assert!(app.detail_open, "the details are always open");
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::Detail);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::Detail, "details are the right edge");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Agents);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Agents, "agents are the left edge");
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::List, "right from an agent goes to its PR");
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+    }
+
+    #[tokio::test]
+    async fn in_the_details_up_and_down_scroll_instead_of_moving_the_selection() {
+        let mut app = app_with_agents();
+        let before = app.selected.clone();
+        press(&mut app, KeyCode::Right);
         press(&mut app, KeyCode::Char('j'));
-        assert_eq!(app.selected.as_deref(), Some("b3"));
-        assert!(!app.detail_open);
-        press(&mut app, KeyCode::Enter);
-        assert!(
-            !app.focus_agents && app.detail_open,
-            "enter goes to the item"
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.detail_scroll, 3);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.detail_scroll, 2);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.detail_scroll, 0);
+        assert_eq!(app.selected, before);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::List, "esc returns to the list");
+    }
+
+    #[tokio::test]
+    async fn resize_keys_change_the_focused_columns_share() {
+        let mut app = loaded_app();
+        let before = app.list_pct;
+        press(&mut app, KeyCode::Char('>'));
+        assert_eq!(app.list_pct, before + 5, "the list grows");
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('>'));
+        assert_eq!(app.list_pct, before, "growing the details shrinks the list");
+        for _ in 0..30 {
+            press(&mut app, KeyCode::Char('>'));
+        }
+        assert_eq!(app.list_pct, 15, "clamped");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        app.agent_area = Rect::new(0, 0, 40, 10);
+        press(&mut app, KeyCode::Char('>'));
+        assert_eq!(app.agents_width, Some(46));
+        press(&mut app, KeyCode::Char('<'));
+        press(&mut app, KeyCode::Char('<'));
+        assert_eq!(app.agents_width, Some(38));
+    }
+
+    #[tokio::test]
+    async fn dragging_a_border_resizes_and_a_click_elsewhere_does_not() {
+        let mut app = loaded_app();
+        app.agents_column = true;
+        app.body_area = Rect::new(0, 1, 200, 40);
+        app.main_area = Rect::new(60, 1, 140, 40);
+        app.div_agents = Rect::new(59, 1, 2, 40);
+        app.div_list = Rect::new(119, 1, 2, 40);
+        let mouse = |kind, x| {
+            Msg::Term(Event::Mouse(MouseEvent {
+                kind,
+                column: x,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        app.update(mouse(MouseEventKind::Down(MouseButton::Left), 60));
+        app.update(mouse(MouseEventKind::Drag(MouseButton::Left), 80));
+        app.update(mouse(MouseEventKind::Up(MouseButton::Left), 80));
+        assert_eq!(app.agents_width, Some(81));
+        app.update(mouse(MouseEventKind::Down(MouseButton::Left), 120));
+        app.update(mouse(MouseEventKind::Drag(MouseButton::Left), 130));
+        assert_eq!(app.list_pct, 50, "71 of 140 columns");
+        app.update(mouse(MouseEventKind::Up(MouseButton::Left), 130));
+        app.update(mouse(MouseEventKind::Drag(MouseButton::Left), 10));
+        assert_eq!(
+            app.list_pct, 50,
+            "a drag that did not start on a border does nothing"
         );
     }
 
@@ -1788,17 +2017,17 @@ mod tests {
         let mut app = app_with_agents();
         app.select(Some("a2".into()));
         press(&mut app, KeyCode::Char('g'));
-        assert!(app.focus_agents);
+        assert_eq!(app.pane, Pane::Agents);
         assert_eq!(app.agent_sel.as_deref(), Some("r2"));
         press(&mut app, KeyCode::Char('g'));
-        assert!(!app.focus_agents);
+        assert_ne!(app.pane, Pane::Agents);
         assert_eq!(app.selected.as_deref(), Some("a2"));
         assert!(app.detail_open);
 
         app.select(Some("b3".into()));
         app.agents.retain(|a| a.origin.item_id != "b3");
         press(&mut app, KeyCode::Char('g'));
-        assert!(!app.focus_agents);
+        assert_ne!(app.pane, Pane::Agents);
         assert!(app.status.as_ref().is_some_and(|s| s.error));
     }
 
@@ -1819,7 +2048,7 @@ mod tests {
         assert_eq!(app.agents_for(&pr).len(), 1);
         assert_eq!(app.agents_for(&issue).len(), 1);
         app.agent_sel = Some("iss".into());
-        app.focus_agents = true;
+        app.pane = Pane::Agents;
         app.follow_agent();
         assert_eq!(
             app.selected.as_deref(),
@@ -1837,7 +2066,7 @@ mod tests {
     async fn p_cycles_through_agents_that_need_input() {
         let mut app = app_with_agents();
         press(&mut app, KeyCode::Char('p'));
-        assert!(app.focus_agents);
+        assert_eq!(app.pane, Pane::Agents);
         assert_eq!(app.agent_sel.as_deref(), Some("n1"));
         app.agents.push(agent_on("n4", "b3", State::Failed, 400));
         press(&mut app, KeyCode::Char('p'));
@@ -1847,7 +2076,7 @@ mod tests {
 
         let mut none = loaded_app();
         press(&mut none, KeyCode::Char('p'));
-        assert!(!none.focus_agents);
+        assert_ne!(none.pane, Pane::Agents);
         assert!(none.status.is_some());
     }
 
@@ -1870,7 +2099,7 @@ mod tests {
         waiting.backend = "codex".into();
         app.agents.push(waiting);
         press(&mut app, KeyCode::Char('s'));
-        assert!(matches!(&app.mode, Mode::Answer(id) if id == "w"));
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::Answer("w".into())));
         for c in "per key".chars() {
             press(&mut app, KeyCode::Char(c));
         }
@@ -1893,7 +2122,7 @@ mod tests {
         app.select(Some("a1".into()));
         press(&mut app, KeyCode::Char('s'));
         assert!(
-            matches!(app.mode, Mode::Answer(_)),
+            matches!(app.mode, Mode::Compose(_)),
             "a1 has a waiting agent"
         );
         press(&mut app, KeyCode::Esc);
@@ -1932,8 +2161,8 @@ mod tests {
     async fn n_starts_a_prompt_prefilled_for_the_kind_of_item() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('n'));
-        assert!(matches!(app.mode, Mode::Agent));
-        assert_eq!(app.input, "", "a PR starts with an empty prompt");
+        assert!(matches!(app.mode, Mode::Compose(_)));
+        assert_eq!(compose_text(&app), "", "a PR starts with an empty prompt");
         press(&mut app, KeyCode::Esc);
 
         let mut issue = item("a", 9, 9);
@@ -1942,18 +2171,20 @@ mod tests {
         app.issues.push(issue);
         press(&mut app, KeyCode::Char('2'));
         press(&mut app, KeyCode::Char('n'));
-        assert_eq!(app.input, Config::default().issue_prompt);
+        assert_eq!(compose_text(&app), Config::default().issue_prompt);
     }
 
     #[tokio::test]
-    async fn tab_cycles_prs_issues_agents() {
+    async fn tab_toggles_prs_and_issues_and_3_focuses_agents() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Tab);
-        assert!(app.tab == Tab::Issues && !app.focus_agents);
+        assert!(app.tab == Tab::Issues && app.pane == Pane::List);
         press(&mut app, KeyCode::Tab);
-        assert!(app.focus_agents);
-        press(&mut app, KeyCode::Tab);
-        assert!(!app.focus_agents && app.tab == Tab::Prs);
+        assert!(app.tab == Tab::Prs);
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.pane, Pane::Agents);
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.pane, Pane::List);
     }
 
     #[tokio::test]
@@ -1974,6 +2205,191 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing ended yet");
     }
 
+    fn press_with(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        app.update(Msg::Term(Event::Key(KeyEvent::new(code, mods))));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_runs_the_prompt_and_backslash_enter_adds_a_line() {
+        let (mut app, _rx) = no_checkout_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "first\\");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            compose_text(&app),
+            "first\n",
+            "the backslash became a newline"
+        );
+        type_text(&mut app, "second");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.agents.len(), 1);
+        assert_eq!(app.agents[0].prompt, "first\nsecond");
+    }
+
+    #[tokio::test]
+    async fn alt_enter_and_shift_enter_add_a_line() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "a");
+        press_with(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        type_text(&mut app, "b");
+        press_with(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        type_text(&mut app, "c");
+        assert_eq!(compose_text(&app), "a\nb\nc");
+        assert!(matches!(app.mode, Mode::Compose(_)));
+    }
+
+    #[tokio::test]
+    async fn pasting_keeps_every_line_and_does_not_submit() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        app.update(Msg::Term(Event::Paste("one\r\ntwo\n\nthree".into())));
+        assert_eq!(compose_text(&app), "one\ntwo\n\nthree");
+        assert!(matches!(app.mode, Mode::Compose(_)));
+    }
+
+    #[tokio::test]
+    async fn the_editor_moves_and_edits_like_a_text_field() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "hello world");
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Delete);
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        type_text(&mut app, "J");
+        press(&mut app, KeyCode::End);
+        press_with(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(compose_text(&app), "Jello ");
+        press_with(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(compose_text(&app), "");
+    }
+
+    #[tokio::test]
+    async fn an_empty_prompt_keeps_the_editor_open() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "   ");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Compose(_)));
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+        assert!(app.agents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_keeps_a_draft_for_the_next_prompt() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "a long prompt I do not want to lose");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(compose_text(&app), "a long prompt I do not want to lose");
+        assert!(app.draft.is_none(), "taken once");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('R'));
+        assert_eq!(
+            compose_text(&app),
+            Config::default().claude_prompt,
+            "a prefilled prompt wins over the draft"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_prompt_can_start_several_backends_but_not_the_same_one_twice() {
+        let (mut app, _rx) = no_checkout_app();
+        let n = app.start_agents(
+            "compare approaches".into(),
+            vec!["claude".into(), "codex".into(), "pi".into()],
+        );
+        assert_eq!(n, 3);
+        assert_eq!(app.agents.len(), 3);
+        let mut names: Vec<&str> = app.agents.iter().map(|a| a.backend.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["claude", "codex", "pi"]);
+        assert!(app.agents.iter().all(|a| a.prompt == "compare approaches"));
+        assert_eq!(app.start_agents("again".into(), vec!["codex".into()]), 0);
+        assert_eq!(app.agents.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_backend_chip_cycle_goes_through_each_then_all() {
+        let mut c = dispatch::Compose {
+            area: crate::textarea::TextArea::default(),
+            target: Target::New,
+            title: String::new(),
+            backends: vec!["claude".into(), "codex".into(), "pi".into()],
+            chosen: vec![true, false, false],
+        };
+        let on = |c: &dispatch::Compose| c.chosen_names();
+        c.cycle(true);
+        assert_eq!(on(&c), ["codex"]);
+        c.cycle(true);
+        assert_eq!(on(&c), ["pi"]);
+        c.cycle(true);
+        assert_eq!(on(&c), ["claude", "codex", "pi"]);
+        c.cycle(true);
+        assert_eq!(on(&c), ["claude"]);
+        c.cycle(false);
+        assert_eq!(on(&c), ["claude", "codex", "pi"], "backwards wraps to all");
+        c.chosen = vec![true, true, false];
+        c.cycle(true);
+        assert_eq!(on(&c), ["claude"], "a custom mix starts the cycle over");
+    }
+
+    #[tokio::test]
+    async fn tab_in_the_editor_changes_the_backends_and_clicks_toggle_them() {
+        let mut app = loaded_app();
+        app.cfg.agents.insert(
+            "mine".into(),
+            crate::config::AgentCmd {
+                command: vec!["my-agent".into()],
+            },
+        );
+        press(&mut app, KeyCode::Char('n'));
+        let names = match &app.mode {
+            Mode::Compose(c) => c.backends.clone(),
+            _ => panic!("no editor"),
+        };
+        assert!(names.contains(&"claude".into()) && names.contains(&"mine".into()));
+        press(&mut app, KeyCode::Tab);
+        let chosen = |app: &App| match &app.mode {
+            Mode::Compose(c) => c.chosen_names(),
+            _ => vec![],
+        };
+        assert_eq!(chosen(&app).len(), 1);
+        assert_ne!(chosen(&app), ["claude"]);
+        app.compose_chips = vec![(Rect::new(10, 5, 8, 1), 0)];
+        app.update(Msg::Term(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert!(
+            chosen(&app).contains(&"claude".to_string()),
+            "clicked chip turned on"
+        );
+        assert!(chosen(&app).len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_keeps_the_prompt_as_a_draft() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "@nope do a thing");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.draft.as_deref(), Some("@nope do a thing"));
+        assert!(app.agents.is_empty());
+    }
+
     #[tokio::test]
     async fn t_without_open_threads_does_nothing() {
         let mut app = loaded_app();
@@ -1987,7 +2403,7 @@ mod tests {
         press(&mut app, KeyCode::Char('J'));
         assert_eq!(app.selected.as_deref(), Some("a2"));
         press(&mut app, KeyCode::Char('R'));
-        assert!(matches!(app.mode, Mode::Agent));
+        assert!(matches!(app.mode, Mode::Compose(_)));
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('M'));
         assert!(matches!(app.mode, Mode::Confirm(Op::Merge(_))));
@@ -2122,13 +2538,13 @@ mod tests {
     async fn t_opens_the_coderabbit_prompt_when_threads_are_open() {
         let mut app = rabbit_app(2);
         press(&mut app, KeyCode::Char('t'));
-        assert!(matches!(app.mode, Mode::Agent));
-        assert_eq!(app.input, Config::default().coderabbit_prompt);
-        assert!(app.input.contains("CodeRabbit"));
+        assert!(matches!(app.mode, Mode::Compose(_)));
+        assert_eq!(compose_text(&app), Config::default().coderabbit_prompt);
+        assert!(compose_text(&app).contains("CodeRabbit"));
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('R'));
         assert_eq!(
-            app.input,
+            compose_text(&app),
             Config::default().claude_prompt,
             "r keeps its own prompt"
         );
@@ -2173,14 +2589,14 @@ mod tests {
             capped: false,
         });
         app.prs[1].rabbit = app.prs[0].rabbit;
-        app.start_agent("repair".into());
-        assert!(app.is_busy("a2"));
+        start(&mut app, "repair");
+        assert!(busy(&app, "a2"));
         press(&mut app, KeyCode::Char('t'));
         assert!(
-            matches!(app.mode, Mode::Agent),
+            matches!(app.mode, Mode::Compose(_)),
             "the editor can open while busy"
         );
-        app.start_agent(Config::default().coderabbit_prompt);
+        start(&mut app, &Config::default().coderabbit_prompt);
         assert_eq!(app.agents.len(), 1, "a second run is refused");
         assert_eq!(app.agents[0].prompt, "repair");
         assert!(app.status.as_ref().is_some_and(|s| s.error));

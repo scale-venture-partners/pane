@@ -126,6 +126,10 @@ pub fn build_prompt(item: &Item, task: &str, worktree: bool) -> String {
     out
 }
 
+pub fn state_dir() -> PathBuf {
+    state_base()
+}
+
 fn state_base() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -170,6 +174,16 @@ pub fn invocation(template: &[String], prompt: &str) -> Result<Invocation> {
         args,
         stdin: if inline { String::new() } else { prompt.into() },
     })
+}
+
+/// Whether `program` is an executable on `PATH` (or an existing path).
+pub fn on_path(program: &str) -> bool {
+    let p = Path::new(program);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
 }
 
 pub struct Job<'a> {
