@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+- Agents column: `d` marks a session done (it moves to Done and stops counting as waiting on you until it has new activity) and `*` pins it to a Pinned group at the top, for long-lived sessions. Pinned imported sessions stay listed past `import_days`. Both are remembered across restarts.
+
 ## [0.1.0] - 2026-11-29
 
 First public version.

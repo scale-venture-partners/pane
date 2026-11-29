@@ -11,8 +11,8 @@ from three columns**. Selecting any link of the chain moves the other columns on
 
 - Four columns in the order of the work: issues, agents, PRs, details. The details always show
   what is selected: an issue, a PR, or an agent's own page.
-- The **agents column** is an inbox grouped by what you must do: *Needs input*, *Ready for review*,
-  *Running*, *Done*.
+- The **agents column** is an inbox grouped by what you must do: *Pinned* (sessions you pinned),
+  *Needs input*, *Ready for review*, *Running*, *Done*.
 - Rows linked to the selection are tinted in every column, and the details open with a **Linked**
   block. `←` `→` just move focus, because the neighbouring column is already on the related row.
 - `g` is a search across all three (words, `#42`, `owner/name#42`); with nothing typed it lists the
@@ -143,6 +143,8 @@ returns, because the source's list shows the run.
 | `Enter` | anywhere | talk: message the selected agent, or the agent on the selected PR or issue; with none, start one |
 | `s` | agent, PR | message the agent here; never starts a new one |
 | `x` | agent | stop a running agent, or dismiss a finished one |
+| `d` | agent | mark it done: it moves to Done and stops counting as waiting on you, until the session has new activity; again to undo. A running session cannot be marked |
+| `*` | agent | pin it to the top of the column, whatever its state; again to unpin |
 | `r` `t` | PR | unchanged: repair, CodeRabbit |
 
 Commands stay single letters and case-insensitive. `x` means "end this" in both panes: close the
@@ -170,6 +172,21 @@ are refused.
   with `resume = [...]` in an `[agents.<name>]` table (`{session}` and `{prompt}` are replaced).
   A custom source has no resume command unless you configure one.
 - **A running agent** cannot be messaged; wait for it to finish.
+
+## Pinning and marking done
+
+For sessions that live for days. Both are kept per session id in `marks.json` next to the other
+state, so they cover imported sessions and pane's own runs alike.
+
+- **Pinned** sessions form a *Pinned* group above everything else and keep their own state mark, so
+  a pinned session that asks a question still shows `?` and `p` still finds it. Pinned imported
+  sessions are kept past `import_days`, which otherwise hides finished sessions that have been idle
+  that long.
+- **Done** is for a session you have dealt with but that stays open: it moves to *Done* and no
+  longer counts in the header's `?`. The mark lapses when the session has any new activity (a new
+  reply, a new run), so a revived session comes back on its own. Done marks are forgotten after 90
+  days.
+- `x` still dismisses a session for good; pins and done marks only reorder.
 
 ## Known gaps
 

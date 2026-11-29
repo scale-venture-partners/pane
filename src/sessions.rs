@@ -7,7 +7,7 @@ use crate::agents::{now_secs, Agent, Origin, State, Turn};
 use crate::config::Config;
 use crate::runner;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
@@ -194,7 +194,18 @@ fn claude_transcripts(claude_dir: &Path) -> HashMap<String, PathBuf> {
 
 /// Dates each Claude Code session by its transcript's last write, drops the ones untouched since
 /// `since`, and reads the end of the conversation of those that remain.
+#[cfg(test)]
 fn enrich_claude(raws: Vec<Raw>, claude_dir: &Path, since: u64) -> Vec<Raw> {
+    enrich_claude_with(raws, claude_dir, since, &HashSet::new())
+}
+
+/// As `enrich_claude`, but sessions whose id is in `keep` stay however old they are.
+fn enrich_claude_with(
+    raws: Vec<Raw>,
+    claude_dir: &Path,
+    since: u64,
+    keep: &HashSet<String>,
+) -> Vec<Raw> {
     let index = claude_transcripts(claude_dir);
     raws.into_iter()
         .filter_map(|mut r| {
@@ -202,7 +213,7 @@ fn enrich_claude(raws: Vec<Raw>, claude_dir: &Path, since: u64) -> Vec<Raw> {
                 r.updated = mtime_secs(path).unwrap_or(r.started).max(r.started);
                 r.source = path.clone();
             }
-            if r.updated < since {
+            if r.updated < since && !keep.contains(&r.id) {
                 return None;
             }
             if r.source.as_os_str().is_empty() {
@@ -399,7 +410,26 @@ fn dirs_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Codex sessions modified since `since`, from `<root>/sessions/YYYY/MM/DD/rollout-*.jsonl`.
+#[cfg(test)]
 pub fn read_codex(root: &Path, since: u64, skip_under: &Path) -> Vec<Raw> {
+    read_codex_with(root, since, skip_under, &HashSet::new())
+}
+
+/// Whether a session file belongs to one of the ids in `keep`: both CLIs put the session's uuid
+/// in the file name.
+fn is_kept(file_name: &str, keep: &HashSet<String>) -> bool {
+    keep.iter()
+        .filter_map(|id| id.split_once(':').map(|(_, u)| u))
+        .any(|uuid| !uuid.is_empty() && file_name.contains(uuid))
+}
+
+/// As `read_codex`, but files of the sessions in `keep` are read however old they are.
+pub fn read_codex_with(
+    root: &Path,
+    since: u64,
+    skip_under: &Path,
+    keep: &HashSet<String>,
+) -> Vec<Raw> {
     let mut out = vec![];
     for y in dirs_in(&root.join("sessions")) {
         for m in dirs_in(&y) {
@@ -412,7 +442,8 @@ pub fn read_codex(root: &Path, since: u64, skip_under: &Path) -> Vec<Raw> {
                     if !(name.starts_with("rollout-") && name.ends_with(".jsonl")) {
                         continue;
                     }
-                    let Some(mt) = mtime_secs(&f).filter(|t| *t >= since) else {
+                    let Some(mt) = mtime_secs(&f).filter(|t| *t >= since || is_kept(name, keep))
+                    else {
                         continue;
                     };
                     out.extend(parse_codex_file(&f, mt, skip_under));
@@ -488,7 +519,18 @@ fn parse_pi_file(path: &Path, mtime: u64, skip_under: &Path) -> Option<Raw> {
 }
 
 /// Pi sessions modified since `since`, from `<root>/sessions/<project>/*.jsonl`.
+#[cfg(test)]
 pub fn read_pi(root: &Path, since: u64, skip_under: &Path) -> Vec<Raw> {
+    read_pi_with(root, since, skip_under, &HashSet::new())
+}
+
+/// As `read_pi`, but files of the sessions in `keep` are read however old they are.
+pub fn read_pi_with(
+    root: &Path,
+    since: u64,
+    skip_under: &Path,
+    keep: &HashSet<String>,
+) -> Vec<Raw> {
     let mut out = vec![];
     for project in dirs_in(&root.join("sessions")) {
         let Ok(files) = std::fs::read_dir(&project) else {
@@ -498,7 +540,8 @@ pub fn read_pi(root: &Path, since: u64, skip_under: &Path) -> Vec<Raw> {
             if f.extension().is_none_or(|x| x != "jsonl") {
                 continue;
             }
-            let Some(mt) = mtime_secs(&f).filter(|t| *t >= since) else {
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some(mt) = mtime_secs(&f).filter(|t| *t >= since || is_kept(name, keep)) else {
                 continue;
             };
             out.extend(parse_pi_file(&f, mt, skip_under));
@@ -608,9 +651,9 @@ fn home() -> PathBuf {
         .unwrap_or_default()
 }
 
-/// Every session the installed CLIs know about: all that are going or waiting, and finished ones
-/// from the last `days` days. The second value lists sources that could not be read.
-pub fn import(cfg: &Config) -> (Vec<Agent>, Vec<String>) {
+/// Every session the installed CLIs know about: all that are going or waiting, finished ones
+/// from the last `days` days, and any older ones in `keep` (the pinned ones). The second value lists sources that could not be read.
+pub fn import(cfg: &Config, keep: &HashSet<String>) -> (Vec<Agent>, Vec<String>) {
     if !cfg.import_sessions {
         return (vec![], vec![]);
     }
@@ -622,21 +665,24 @@ pub fn import(cfg: &Config) -> (Vec<Agent>, Vec<String>) {
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".claude"));
     match claude_sessions() {
-        Ok(list) => raws.extend(enrich_claude(list, &claude_dir, since)),
+        Ok(list) => raws.extend(enrich_claude_with(list, &claude_dir, since, keep)),
         Err(e) => errors.push(e),
     }
     let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".codex"));
-    raws.extend(read_codex(&codex_home, since, &skip));
+    raws.extend(read_codex_with(&codex_home, since, &skip, keep));
     let pi_dir = std::env::var_os("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".pi/agent"));
-    raws.extend(read_pi(&pi_dir, since, &skip));
+    raws.extend(read_pi_with(&pi_dir, since, &skip, keep));
     for (name, src) in &cfg.sources {
         let backend = src.backend.clone().unwrap_or_else(|| name.clone());
         match custom_sessions(&backend, &src.command) {
-            Ok(list) => raws.extend(list.into_iter().filter(|r| r.updated >= since)),
+            Ok(list) => raws.extend(
+                list.into_iter()
+                    .filter(|r| r.updated >= since || keep.contains(&r.id)),
+            ),
             Err(e) => errors.push(e),
         }
     }
@@ -743,6 +789,26 @@ mod tests {
             State::Done,
             "an abandoned turn is not still running"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pinned_session_is_read_however_old_it_is() {
+        let root = scratch("codex-keep");
+        let lines = codex_lines("/work/r", r#""cli""#, true);
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        write(
+            &root,
+            "sessions/2026/11/20/rollout-2026-11-20T10-00-00-c1.jsonl",
+            &refs,
+        );
+        let future = now_secs() + 100;
+        let nowhere = Path::new("/nowhere");
+        assert!(read_codex(&root, future, nowhere).is_empty(), "too old");
+        let keep: HashSet<String> = ["codex:c1".to_string()].into();
+        assert_eq!(read_codex_with(&root, future, nowhere, &keep).len(), 1);
+        let other: HashSet<String> = ["codex:c2".to_string()].into();
+        assert!(read_codex_with(&root, future, nowhere, &other).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
