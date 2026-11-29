@@ -586,6 +586,13 @@ fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     let (now, spinner) = (agents::now_secs(), app.spinner());
     let label = |s: &str| Span::styled(format!(" {s:<6}"), DIM);
+    // Width of the marker `guess` adds, so a title can make room for it.
+    let mark = |id: &str| {
+        l.inferred
+            .iter()
+            .find(|(g, _)| g == id)
+            .map_or(0, |(_, p)| format!("  inferred {p}%").chars().count())
+    };
     let guess = |id: &str| {
         l.inferred
             .iter()
@@ -598,7 +605,10 @@ fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             let mut spans = vec![
                 label("Issue"),
                 Span::styled(format!("{} ", i.short()), Color::Blue),
-                Span::raw(truncate(&one_line(&i.title, 200), width.saturating_sub(30))),
+                Span::raw(truncate(
+                    &one_line(&i.title, 200),
+                    width.saturating_sub(9 + i.short().chars().count() + mark(id)),
+                )),
             ];
             spans.extend(guess(id));
             out.push(Line::from(spans));
@@ -611,7 +621,7 @@ fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 label("Agent"),
                 Span::styled(format!("{glyph} "), color),
                 Span::styled(format!("{} ", backend_tag(&a.backend)), DIM),
-                Span::raw(truncate(&a.headline(), width.saturating_sub(32))),
+                Span::raw(truncate(&a.headline(), width.saturating_sub(21 + mark(id)))),
                 Span::styled(format!("  {}", short_age(a.age_secs(now))), DIM),
             ];
             spans.extend(guess(id));
@@ -624,7 +634,12 @@ fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 label("PR"),
                 ci_span(p.ci),
                 Span::styled(format!(" {}#{} ", p.repo, p.number), Color::Blue),
-                Span::raw(truncate(&one_line(&p.title, 200), width.saturating_sub(34))),
+                Span::raw(truncate(
+                    &one_line(&p.title, 200),
+                    width.saturating_sub(
+                        12 + p.repo.chars().count() + p.number.to_string().len() + mark(id),
+                    ),
+                )),
             ];
             spans.extend(guess(id));
             out.push(Line::from(spans));
@@ -1360,6 +1375,9 @@ fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &
 /// Refresh state for the bottom bar, plus any repos being refreshed after an action.
 fn refresh_spans(app: &App) -> Vec<Span<'static>> {
     let mut spans = main_refresh_spans(app);
+    if let Some(text) = app.judge_summary() {
+        spans.insert(0, Span::styled(format!("{text}   "), DIM));
+    }
     if !app.repo_refreshing.is_empty() && !app.loading {
         let mut names: Vec<&str> = app
             .repo_refreshing

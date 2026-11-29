@@ -121,6 +121,20 @@ impl App {
         self.apply_judgments();
     }
 
+    /// `judge 12 calls · 31k tokens`, with the number running, for the footer.
+    pub fn judge_summary(&self) -> Option<String> {
+        let j = self.judging.as_ref()?;
+        let tokens = (j.usage.input + j.usage.output) / 1000;
+        let running = match j.inflight.len() {
+            0 => String::new(),
+            n => format!(" · {n} running"),
+        };
+        Some(format!(
+            "judge {} calls · {tokens}k tokens{running}",
+            j.calls
+        ))
+    }
+
     /// Reads the saved outcome for `key` that was made for these inputs.
     pub fn judged(&self, key: &str, hash: &str) -> Option<&Outcome> {
         self.judging.as_ref()?.store.get(key, hash)

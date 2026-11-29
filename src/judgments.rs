@@ -107,11 +107,7 @@ impl Store {
         );
     }
 
-    /// Drops entries whose key does not pass `keep`.
-    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
-        self.entries.retain(|k, _| keep(k));
-    }
-
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -207,14 +203,5 @@ mod tests {
         std::fs::write(&path, "{not json").unwrap();
         assert!(Store::open(Some(path)).is_err());
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn retain_drops_entries_that_no_longer_apply() {
-        let mut s = Store::default();
-        s.put("title:a", "h", Outcome::Text("A".into()));
-        s.put("title:b", "h", Outcome::Text("B".into()));
-        s.retain(|k| k == "title:a");
-        assert_eq!(s.len(), 1);
     }
 }

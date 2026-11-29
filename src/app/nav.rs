@@ -98,12 +98,13 @@ impl App {
         }
     }
 
-    fn ctx_of(&self, i: &Item, now: chrono::DateTime<chrono::Utc>) -> Ctx {
+    pub(super) fn ctx_of(&self, i: &Item, now: chrono::DateTime<chrono::Utc>) -> Ctx {
         Ctx {
             now,
             mine: self.is_mine(i),
             linked: self.linked_ids.contains(&i.id),
             waiting: self.waiting_ids.contains(&i.id),
+            kind: self.facets.get(&i.id).copied(),
         }
     }
 

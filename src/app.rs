@@ -1,4 +1,5 @@
 mod dispatch;
+mod facets;
 mod inference;
 mod judging;
 pub mod nav;
@@ -173,6 +174,8 @@ pub struct App {
     judging: Option<judging::Judging>,
     /// Sessions a model matched to a PR or issue, by agent id.
     inferred: HashMap<String, inference::Inferred>,
+    /// Model-judged kind of each issue, by item id.
+    facets: HashMap<String, &'static str>,
     /// How the issues column groups and orders its rows.
     pub issue_view: crate::triage::View,
     /// Items that have a link, or an agent waiting on them; see `recompute_linked`.
@@ -282,6 +285,7 @@ impl App {
             linear_error: None,
             judging: None,
             inferred: HashMap::new(),
+            facets: HashMap::new(),
             issue_view: crate::triage::View::default(),
             linked_ids: HashSet::new(),
             waiting_ids: HashSet::new(),
@@ -685,6 +689,7 @@ impl App {
         if relinks {
             self.recompute_linked();
             self.refresh_inferred();
+            self.refresh_facets();
         }
         !tick || self.tick_needs_redraw()
     }
@@ -4512,5 +4517,16 @@ mod tests {
         press(&mut app, KeyCode::Char('z'));
         let s = app.status.as_ref().unwrap();
         assert!(s.text.contains("no open PR or issue matched"), "{}", s.text);
+    }
+
+    #[tokio::test]
+    async fn kind_searches_use_the_judged_facet() {
+        let mut app = loaded_app();
+        app.issues = vec![triaged("a", "started", 0, 1), triaged("b", "started", 0, 1)];
+        app.facets.insert("a".into(), "bug");
+        app.filters[0] = "kind:bug".into();
+        assert_eq!(issue_ids(&app), ["a"]);
+        app.filters[0] = "-kind:bug".into();
+        assert_eq!(issue_ids(&app), ["b"]);
     }
 }

@@ -72,6 +72,8 @@ pub struct Ctx {
     pub linked: bool,
     /// An agent working on it is waiting for the user.
     pub waiting: bool,
+    /// The model-judged kind, when there is one.
+    pub kind: Option<&'static str>,
 }
 
 fn age_days(i: &Item, now: DateTime<Utc>) -> i64 {
@@ -164,6 +166,7 @@ enum Pred {
     Assignee(String),
     Priority(u8),
     Is(Is),
+    Kind(String),
     /// Newer than (`<`) or older than (`>`) this many seconds.
     Age(bool, i64),
     Word(String),
@@ -224,6 +227,7 @@ impl Query {
                 "repo" if !val.is_empty() => Some(Pred::Repo(val)),
                 "label" if !val.is_empty() => Some(Pred::Label(val)),
                 "assignee" if !val.is_empty() => Some(Pred::Assignee(val)),
+                "kind" if !val.is_empty() => Some(Pred::Kind(val)),
                 "priority" => parse_priority(&val).map(Pred::Priority),
                 "age" => parse_age(&val).map(|(n, s)| Pred::Age(n, s)),
                 "is" => match val.as_str() {
@@ -275,6 +279,7 @@ impl Pred {
                         || viewer.is_some_and(|me| v == "me" && me == i.author)
                 }
             }
+            Pred::Kind(v) => c.kind == Some(v.as_str()),
             Pred::Priority(p) => i.triage.priority == *p,
             Pred::Is(Is::Linked) => c.linked,
             Pred::Is(Is::Mine) => c.mine,
@@ -329,6 +334,7 @@ mod tests {
             mine,
             linked,
             waiting: false,
+            kind: None,
         }
     }
 

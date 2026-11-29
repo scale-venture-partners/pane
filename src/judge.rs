@@ -17,6 +17,8 @@ pub struct Choice {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
+    /// Part of the provider contract; no judgment asks a yes/no question yet.
+    #[allow(dead_code)]
     Predicate,
     Pick(Vec<Choice>),
 }
