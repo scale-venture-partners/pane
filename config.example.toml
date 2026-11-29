@@ -63,8 +63,7 @@ repo_roots = ["~/code", "~/src"]
 # Linear issues next to GitHub's. The key comes from $LINEAR_API_KEY or a command. Keep these
 # tables last, like the ones above.
 # [linear]
-# oauth_client_id = "..."      # then run `pane login linear`; callback URL http://localhost:47813/callback
-# api_key_cmd = ["op", "read", "op://Private/Linear/credential"]   # or an API key instead
+# api_key_cmd = ["op", "read", "op://Private/Linear/credential"]
 # assigned_to_me = true
 # teams = ["SCA"]
 # [linear.team_repos]

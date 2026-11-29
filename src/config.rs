@@ -39,12 +39,6 @@ pub struct LinearCfg {
     pub api_key_env: String,
     /// A command that prints the key, used instead of the environment variable when set.
     pub api_key_cmd: Option<Vec<String>>,
-    /// The client id of a Linear OAuth app, for signing in with `pane login linear` instead of
-    /// using an API key.
-    pub oauth_client_id: Option<String>,
-    /// The localhost port of the sign-in redirect; the app's callback URL is
-    /// `http://localhost:<port>/callback`.
-    pub oauth_port: u16,
     /// Show the open issues assigned to you.
     pub assigned_to_me: bool,
     /// Also show every open issue of these team keys (`SCA`).
@@ -59,8 +53,6 @@ impl Default for LinearCfg {
         Self {
             api_key_env: "LINEAR_API_KEY".into(),
             api_key_cmd: None,
-            oauth_client_id: None,
-            oauth_port: 47813,
             assigned_to_me: true,
             teams: vec![],
             team_repos: BTreeMap::new(),
@@ -267,15 +259,6 @@ impl Config {
             bail!("sources.{name}.spawn and resume must not be empty");
         }
         if let Some(l) = &self.linear {
-            if l.oauth_port < 1024 {
-                bail!("linear.oauth_port must be 1024 or higher");
-            }
-            if l.oauth_client_id
-                .as_ref()
-                .is_some_and(|c| c.trim().is_empty())
-            {
-                bail!("linear.oauth_client_id must not be empty");
-            }
             if l.api_key_cmd.as_ref().is_some_and(Vec::is_empty) {
                 bail!("linear.api_key_cmd must not be empty");
             }

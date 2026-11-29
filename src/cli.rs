@@ -8,25 +8,11 @@ pub enum Cli {
     },
     /// Print the URL of every item that would be shown, then exit.
     Check,
-    /// Sign in to Linear with OAuth, or forget that sign-in.
-    LoginLinear,
-    LogoutLinear,
     Help,
     Version,
 }
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
-    let args: Vec<String> = args.into_iter().collect();
-    if let Some(cmd @ ("login" | "logout")) = args.first().map(String::as_str) {
-        return match args.get(1).map(String::as_str) {
-            Some("linear") if args.len() == 2 => Ok(if cmd == "login" {
-                Cli::LoginLinear
-            } else {
-                Cli::LogoutLinear
-            }),
-            _ => Err(format!("usage: pane {cmd} linear")),
-        };
-    }
     let mut cli = Cli::Run { demo: false };
     let mut seen_mode = false;
     for arg in args {
@@ -52,12 +38,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
 pub fn usage(config_path: &str) -> String {
     format!(
         "pane: live terminal dashboard for open GitHub PRs and issues\n\n\
-         usage: pane [--demo | --check]\n\
-         \x20      pane login linear | logout linear\n\n\
+         usage: pane [--demo | --check]\n\n\
          \x20 --demo       run on fictional data; no network or GitHub account needed\n\
          \x20 --check      print the URL of every open PR and issue pane would show, then exit\n\
-         \x20 login linear   sign in to Linear in the browser (needs linear.oauth_client_id)\n\
-         \x20 logout linear  forget that sign-in\n\
          \x20 -V, --version\n\
          \x20 -h, --help\n\n\
          config: {config_path}\n\
@@ -101,25 +84,9 @@ mod tests {
     }
 
     #[test]
-    fn login_and_logout_take_linear_and_nothing_else() {
-        assert_eq!(p(&["login", "linear"]), Ok(Cli::LoginLinear));
-        assert_eq!(p(&["logout", "linear"]), Ok(Cli::LogoutLinear));
-        assert!(p(&["login"]).unwrap_err().contains("pane login linear"));
-        assert!(p(&["login", "github"]).is_err());
-        assert!(p(&["login", "linear", "--demo"]).is_err());
-    }
-
-    #[test]
     fn usage_mentions_every_flag() {
         let u = usage("/x/config.toml");
-        for flag in [
-            "--demo",
-            "--check",
-            "--version",
-            "--help",
-            "/x/config.toml",
-            "login linear",
-        ] {
+        for flag in ["--demo", "--check", "--version", "--help", "/x/config.toml"] {
             assert!(u.contains(flag), "{flag}");
         }
     }

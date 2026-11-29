@@ -1316,7 +1316,7 @@ pub fn is_web_url(url: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
-pub(crate) fn open_url(url: &str) -> Result<(), String> {
+fn open_url(url: &str) -> Result<(), String> {
     if !is_web_url(url) {
         return Err(format!("refusing to open a non-web link: {url}"));
     }
