@@ -25,8 +25,9 @@ const ISSUE_FIELDS: &str = r#"
   attachments{nodes{url}}
 "#;
 
-/// The API key: the output of `api_key_cmd` when set, else the environment variable.
-pub async fn api_key(cfg: &LinearCfg) -> Result<String> {
+/// The value of the `Authorization` header: an API key from `api_key_cmd` or the environment, or
+/// a bearer token from `pane login linear`, renewed when it is about to expire.
+pub async fn authorization(cfg: &LinearCfg) -> Result<String> {
     if let Some(cmd) = &cfg.api_key_cmd {
         let (program, args) = cmd.split_first().context("api_key_cmd is empty")?;
         let out = Command::new(program)
@@ -43,37 +44,47 @@ pub async fn api_key(cfg: &LinearCfg) -> Result<String> {
         }
         return Ok(key);
     }
-    match std::env::var(&cfg.api_key_env) {
-        Ok(k) if !k.trim().is_empty() => Ok(k.trim().to_string()),
-        _ => bail!(
-            "no Linear key: set ${} or linear.api_key_cmd",
+    if let Ok(k) = std::env::var(&cfg.api_key_env) {
+        if !k.trim().is_empty() {
+            return Ok(k.trim().to_string());
+        }
+    }
+    if let Some(token) = crate::oauth::access_token(cfg.oauth_client_id.as_deref()).await? {
+        return Ok(format!("Bearer {token}"));
+    }
+    match &cfg.oauth_client_id {
+        Some(_) => bail!("not signed in to Linear: run `pane login linear`"),
+        None => bail!(
+            "no Linear key: set ${} or linear.api_key_cmd, or set linear.oauth_client_id and run `pane login linear`",
             cfg.api_key_env
         ),
     }
 }
 
-/// A curl config that posts `body` with the key, escaped for curl's quoted-string syntax.
-pub fn curl_config(key: &str, body: &str) -> String {
-    let q = |s: &str| {
-        let mut out = String::from("\"");
-        for c in s.chars() {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c => out.push(c),
-            }
+/// Quotes a string for curl's config-file syntax.
+pub fn curl_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
         }
-        out.push('"');
-        out
-    };
+    }
+    out.push('"');
+    out
+}
+
+/// A curl config that posts `body` with the key, escaped for curl's quoted-string syntax.
+pub fn curl_config(authorization: &str, body: &str) -> String {
     format!(
         "url = {}\nheader = {}\nheader = \"Content-Type: application/json\"\nrequest = \"POST\"\ndata-binary = {}\nsilent\nshow-error\nmax-time = 30\n",
-        q(ENDPOINT),
-        q(&format!("Authorization: {key}")),
-        q(body)
+        curl_quote(ENDPOINT),
+        curl_quote(&format!("Authorization: {authorization}")),
+        curl_quote(body)
     )
 }
 
@@ -213,7 +224,7 @@ pub fn parse_issue(n: &Value, cfg: &LinearCfg, mine: bool) -> Option<Item> {
 
 /// Open issues for the configured filters, newest activity last.
 pub async fn fetch(cfg: &LinearCfg) -> Result<Vec<Item>> {
-    let key = api_key(cfg).await?;
+    let key = authorization(cfg).await?;
     let open = json!({ "state": { "type": { "nin": CLOSED_TYPES } } });
     let mut items: Vec<Item> = vec![];
     let add = |nodes: &Value, mine: bool, items: &mut Vec<Item>| {
@@ -327,7 +338,7 @@ pub fn parse_detail(n: &Value) -> Detail {
 }
 
 pub async fn fetch_detail(cfg: &LinearCfg, item: &Item) -> Result<Detail> {
-    let key = api_key(cfg).await?;
+    let key = authorization(cfg).await?;
     let q = r#"query($id:String!){ issue(id:$id){
         description createdAt state{name type color} assignee{name displayName}
         labels{nodes{name color}}
@@ -339,7 +350,7 @@ pub async fn fetch_detail(cfg: &LinearCfg, item: &Item) -> Result<Detail> {
 }
 
 pub async fn comment(cfg: &LinearCfg, item: &Item, body: &str) -> Result<String> {
-    let key = api_key(cfg).await?;
+    let key = authorization(cfg).await?;
     let q = "mutation($id:String!,$body:String!){ commentCreate(input:{issueId:$id,body:$body}){ success } }";
     let d = graphql(&key, q, json!({ "id": item.id, "body": body })).await?;
     if d.pointer("/commentCreate/success") != Some(&Value::Bool(true)) {
@@ -350,7 +361,7 @@ pub async fn comment(cfg: &LinearCfg, item: &Item, body: &str) -> Result<String>
 
 /// Moves the issue to its team's first `completed` state.
 pub async fn close(cfg: &LinearCfg, item: &Item) -> Result<String> {
-    let key = api_key(cfg).await?;
+    let key = authorization(cfg).await?;
     let states = graphql(
         &key,
         "query($id:String!){ issue(id:$id){ team{ states{ nodes{ id type position } } } } }",
@@ -516,12 +527,12 @@ mod tests {
             api_key_cmd: Some(vec!["sh".into(), "-c".into(), "echo  lin_from_cmd ".into()]),
             ..LinearCfg::default()
         };
-        assert_eq!(api_key(&c).await.unwrap(), "lin_from_cmd");
+        assert_eq!(authorization(&c).await.unwrap(), "lin_from_cmd");
         c.api_key_cmd = Some(vec!["false".into()]);
-        assert!(api_key(&c).await.is_err());
+        assert!(authorization(&c).await.is_err());
         c.api_key_cmd = None;
         c.api_key_env = "PANE_TEST_NO_SUCH_LINEAR_KEY".into();
-        let e = api_key(&c).await.unwrap_err().to_string();
+        let e = authorization(&c).await.unwrap_err().to_string();
         assert!(e.contains("PANE_TEST_NO_SUCH_LINEAR_KEY"), "{e}");
     }
 }

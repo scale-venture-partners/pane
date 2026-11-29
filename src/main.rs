@@ -10,6 +10,7 @@ mod diff;
 mod gh;
 mod linear;
 mod markdown;
+mod oauth;
 mod runner;
 mod sessions;
 mod stack;
@@ -47,6 +48,28 @@ async fn main() -> Result<()> {
         }
         cli::Cli::Version => {
             println!("pane {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        cli::Cli::LoginLinear => {
+            let cfg = config::load()?;
+            let Some(client_id) = cfg
+                .linear
+                .as_ref()
+                .and_then(|l| l.oauth_client_id.clone().map(|c| (c, l.oauth_port)))
+            else {
+                anyhow::bail!(
+                    "set linear.oauth_client_id (and the callback URL http://localhost:<oauth_port>/callback in your Linear OAuth app) first; see the README"
+                );
+            };
+            oauth::login(&client_id.0, client_id.1).await?;
+            return Ok(());
+        }
+        cli::Cli::LogoutLinear => {
+            if oauth::logout()? {
+                println!("Forgot the Linear sign-in.");
+            } else {
+                println!("There was no Linear sign-in to forget.");
+            }
             return Ok(());
         }
         cli::Cli::Check => {

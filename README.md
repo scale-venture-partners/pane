@@ -134,8 +134,8 @@ A `[linear]` table adds Linear as a second source of issues, in the same Issues 
 
 ```toml
 [linear]
-# The key comes from $LINEAR_API_KEY, or from a command (a password manager, say):
-# api_key_cmd = ["op", "read", "op://Private/Linear/credential"]
+oauth_client_id = "…"        # sign in with `pane login linear` (see below), or use an API key:
+# api_key_cmd = ["op", "read", "op://Private/Linear/credential"]   # or $LINEAR_API_KEY
 assigned_to_me = true        # open issues assigned to you (the default)
 teams = ["SCA"]              # also every open issue of these teams
 [linear.team_repos]
@@ -147,7 +147,8 @@ SCA = "my-org/my-repo"       # where agents work for a team's issues
 - **Actions:** `c` comments on the issue and `x` marks it done (it moves to the team's first completed state, after a confirmation). Approve, merge and the draft toggle are for GitHub PRs.
 - **Agents:** `n` on a Linear issue starts an agent in the repository the issue's attached PR, or `team_repos`, names; with neither, pane says what to set. The prompt gives the agent the issue's identifier and URL.
 - **Filters:** `i` (only mine) counts the issues assigned to you for Linear, and `/` filters by identifier and title like any other row.
-- **Needs:** `curl`, and a Linear API key (Linear: Settings → Security & access → Personal API keys).
+- **Signing in:** either OAuth or an API key. For OAuth, create an OAuth application in Linear (Settings → API → OAuth applications) with the callback URL `http://localhost:47813/callback`, put its client id in `linear.oauth_client_id`, and run `pane login linear`: pane opens your browser, catches the redirect on localhost (PKCE, so no client secret) and stores the tokens in `~/.local/state/pane/linear-token.json`, readable only by you. Access tokens last a day and are renewed automatically; `pane logout linear` forgets them. Change the callback port with `linear.oauth_port` (and the URL to match). For an API key (Settings → Security & access → Personal API keys), set `$LINEAR_API_KEY` or `linear.api_key_cmd`; a key or command takes precedence over a stored sign-in.
+- **Needs:** `curl`.
 
 ## Agents
 
@@ -193,7 +194,7 @@ When a run ends, pane refreshes that item's checks, reviews and diff right away 
 
 ## Security and privacy
 
-- pane talks to GitHub through your `gh` login and, if you turn it on, to Linear with an API key that it reads from an environment variable or a command at each refresh. It has no telemetry and stores no credentials. Linear requests go through `curl`, with the key passed on stdin so it never appears in the process list.
+- pane talks to GitHub through your `gh` login and, if you turn it on, to Linear with an API key (read from an environment variable or a command at each refresh) or an OAuth sign-in. It has no telemetry; the only thing it stores is the Linear OAuth tokens you create with `pane login linear`, in a file only you can read. Linear requests go through `curl`, with the key passed on stdin so it never appears in the process list.
 - Links are opened only if they are `http://` or `https://`; anything else in a check or PR URL is refused.
 - **Agents run autonomously on content you did not write.** A PR's or issue's title, description, comments and code can contain text aimed at steering the agent. pane tells it to treat that content as untrusted, and the `claude` and `codex` presets run in a restricted permission mode (the `pi` preset runs with whatever your own pi settings allow), but none of this is a guarantee. Use agents on PRs you trust, and review what they pushed. Keep `claude_worktree = true` (the default) so a bad run cannot touch your working copy.
 - Run logs in `~/.local/state/pane/logs/` contain the full prompt and the agent's output, and agent records in `~/.local/state/pane/agents/` contain the prompt.
