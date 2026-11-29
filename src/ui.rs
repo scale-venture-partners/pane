@@ -778,7 +778,7 @@ fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
         .iter()
         .map(|i| (i.id.clone(), app.group_info(tab, i)))
         .collect();
-    let tree = app.visible_rows_of(tab);
+    let tree = app.rows_incl_folded(tab);
     let visible: Vec<&Item> = tree.iter().map(|(i, _)| *i).collect();
     let mut group_counts: std::collections::HashMap<&str, usize> = Default::default();
     for i in &visible {
@@ -789,17 +789,21 @@ fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
     }
     let sel = app.sel_of(tab).cloned();
     for (i, prefix) in &tree {
+        let folded = app.is_folded(tab, &groups[&i.id].0);
         if groups[&i.id].0 != last_repo {
             last_repo = groups[&i.id].0.clone();
             let head = Line::from(vec![
                 Span::styled(
-                    format!(" {}", groups[&i.id].1),
+                    format!(" {}{}", if folded { "▸ " } else { "" }, groups[&i.id].1),
                     Style::new().bold().fg(Color::Yellow),
                 ),
                 Span::styled(format!("  {}", group_counts[groups[&i.id].0.as_str()]), DIM),
             ]);
             rows.push(ListItem::new(head));
             ids.push(None);
+        }
+        if folded {
+            continue;
         }
         if sel.as_deref() == Some(i.id.as_str()) {
             sel_row = Some(rows.len());
@@ -1472,6 +1476,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("s", "message the agent here (never starts one)"),
         ("e", "rename the selected agent"),
         ("v", "issues view: attention, team, state, priority, recent"),
+        ("-  =", "fold the selected group / open all groups"),
         ("p", "next agent that needs input"),
         ("x", "close PR / issue (confirm); stop or dismiss agent"),
         ("i", "only my items"),

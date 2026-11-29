@@ -82,6 +82,8 @@ Inferred links:
 | `age:<7d`, `age:>30d` | updated within, or longer ago than (`m`, `h`, `d`, `w`) |
 | `kind:bug` | the judged kind (only for issues that have one) |
 
+`-` folds the selected row's group shut (its header stays, with a `▸` and the count) and moves to the next row; `=` opens every group in the column. Cycling the view opens them again.
+
 A term pane does not understand is named under the filter line instead of silently matching
 nothing. While a search is typed the stale issues are searched too.
 

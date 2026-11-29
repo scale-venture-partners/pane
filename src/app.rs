@@ -178,6 +178,8 @@ pub struct App {
     facets: HashMap<String, &'static str>,
     /// How the issues column groups and orders its rows.
     pub issue_view: crate::triage::View,
+    /// Group keys folded shut, for the issues and PRs columns.
+    folded: [HashSet<String>; 2],
     /// Items that have a link, or an agent waiting on them; see `recompute_linked`.
     linked_ids: HashSet<String>,
     waiting_ids: HashSet<String>,
@@ -287,6 +289,7 @@ impl App {
             inferred: HashMap::new(),
             facets: HashMap::new(),
             issue_view: crate::triage::View::default(),
+            folded: [HashSet::new(), HashSet::new()],
             linked_ids: HashSet::new(),
             waiting_ids: HashSet::new(),
             renames: std::collections::BTreeMap::new(),
@@ -1285,6 +1288,8 @@ impl App {
             KeyCode::Char('x') => self.confirm(Op::Close),
             KeyCode::Char('e') if self.pane == Pane::Agents => self.start_rename(),
             KeyCode::Char('v') => self.cycle_view(),
+            KeyCode::Char('-') => self.fold_group(),
+            KeyCode::Char('=') => self.unfold_all(),
             KeyCode::Char('g') => self.open_goto(),
             KeyCode::Char('z') => self.toggle_focus(),
             KeyCode::Char('p') => self.jump_pending(),
@@ -4540,5 +4545,33 @@ mod tests {
         app.issues = vec![old, live];
         assert_eq!(issue_ids(&app), ["live"]);
         assert_eq!(app.stale_hidden(), 1);
+    }
+
+    #[tokio::test]
+    async fn minus_folds_the_selected_group_and_equals_opens_them_all() {
+        let mut app = loaded_app();
+        app.issues = vec![
+            triaged("urgent", "started", 1, 0),
+            triaged("also", "started", 1, 0),
+            triaged("later", "backlog", 4, 3),
+        ];
+        app.issue_view = crate::triage::View::State;
+        app.set_pane(Pane::Issues);
+        app.jump_to(Pane::Issues, "urgent");
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(
+            issue_ids(&app),
+            ["later"],
+            "the In progress group is folded shut"
+        );
+        assert_eq!(
+            app.sel_issue.as_deref(),
+            Some("later"),
+            "selection moves out of it"
+        );
+        let rows = app.rows_incl_folded(Tab::Issues);
+        assert_eq!(rows.len(), 3, "its header can still be drawn");
+        press(&mut app, KeyCode::Char('='));
+        assert_eq!(issue_ids(&app).len(), 3);
     }
 }

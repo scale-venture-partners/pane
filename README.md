@@ -79,6 +79,7 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | `z` | **focus**: narrow every column to the selected issue, agent or PR and what is linked to it; `z` or `Esc` shows everything again |
 | `e` | rename the selected agent (needs nothing configured) |
 | `v` | cycle the issues view: attention, team, state, priority, recent |
+| `-` `=` | fold the selected group shut / open every group in the column |
 | `g` | **go to**: search issues, agents and PRs; with nothing typed, what is linked to the selection |
 | `p` | next agent that needs input |
 | `n` | new agent on the selected PR or issue: opens a prompt editor |

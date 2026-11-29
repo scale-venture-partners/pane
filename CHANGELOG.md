@@ -9,6 +9,7 @@ First public version.
 ### Added
 - Model judgments (`[judge]`, off by default, OpenAI provider, built to take others): generated session titles with `e` to rename (a typed name wins), inferred session links shown as guesses in Linked and in a focus, and a judged `kind` for issues. Answers are cached on disk by their inputs. See `docs/judge.md`.
 - Issues column views (`v`): attention (default, with stale issues hidden and counted), team, state, priority and recent; and search terms in `/` (`state:`, `team:`, `repo:`, `label:`, `assignee:`, `priority:`, `is:`, `age:`, `kind:`, `-` to negate), with unknown terms named instead of matching nothing.
+- Foldable groups in the issues and PRs columns: `-` folds the selected group, `=` opens all.
 - `z` on an item with nothing linked says that no open PR, issue or session matched.
 - Live dashboard of open PRs and issues, grouped by repo, refreshed in the background, with a first-load screen that shows sign-in and query progress.
 - Stacked PRs are nested under the PR they target, with tree connectors.

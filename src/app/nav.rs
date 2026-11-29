@@ -249,17 +249,76 @@ impl App {
         keyed.into_iter().map(|k| k.0).collect()
     }
 
+    /// The list the focus is in, when it is one that has groups.
+    fn grouped_tab(&self) -> Option<Tab> {
+        match self.subject_pane() {
+            Pane::Issues => Some(Tab::Issues),
+            Pane::Prs => Some(Tab::Prs),
+            _ => None,
+        }
+    }
+
+    /// Folds the selected row's group shut and moves to the next row outside it.
+    pub fn fold_group(&mut self) {
+        let Some(tab) = self.grouped_tab() else {
+            return;
+        };
+        let Some(sel) = self.sel_of(tab).cloned() else {
+            return;
+        };
+        let rows: Vec<(String, String)> = self
+            .visible_rows_of(tab)
+            .iter()
+            .map(|(i, _)| (i.id.clone(), self.group_info(tab, i).0))
+            .collect();
+        let Some(pos) = rows.iter().position(|(id, _)| *id == sel) else {
+            return;
+        };
+        let key = rows[pos].1.clone();
+        let next = rows[pos..]
+            .iter()
+            .chain(rows[..pos].iter().rev())
+            .find(|(_, k)| *k != key)
+            .map(|(id, _)| id.clone());
+        self.folded[tab_idx(tab)].insert(key);
+        if let Some(id) = next {
+            self.set_sel(tab, Some(id));
+        }
+        self.ensure_selection();
+    }
+
+    /// Opens every folded group of the focused column.
+    pub fn unfold_all(&mut self) {
+        if let Some(tab) = self.grouped_tab() {
+            self.folded[tab_idx(tab)].clear();
+            self.ensure_selection();
+        }
+    }
+
     /// Moves the issues column to the next view.
     pub fn cycle_view(&mut self) {
         self.issue_view = self.issue_view.next();
+        self.folded[tab_idx(Tab::Issues)].clear();
         self.ensure_selection();
         self.save_layout();
         self.set_status(format!("issues: {}", self.issue_view.name()), false);
     }
 
-    /// Visible items of a column in display order, with stacked PRs nested under their base PR.
-    /// A PR whose base PR is hidden by a filter is shown at the top level.
+    /// Visible items of a column in display order, leaving out the groups folded shut.
     pub fn visible_rows_of(&self, tab: Tab) -> Vec<(&Item, String)> {
+        let mut rows = self.rows_incl_folded(tab);
+        rows.retain(|(i, _)| !self.is_folded(tab, &self.group_info(tab, i).0));
+        rows
+    }
+
+    pub fn is_folded(&self, tab: Tab, group_key: &str) -> bool {
+        self.folded[tab_idx(tab)].contains(group_key)
+    }
+
+    /// Every row the filters allow, folded groups included, for drawing their headers.
+    /// Stacked PRs are nested under their base PR; a PR whose base PR is hidden by a filter is
+    /// shown at the top level.
+    pub fn rows_incl_folded(&self, tab: Tab) -> Vec<(&Item, String)> {
         let items = self.items_of(tab);
         let (q, _) = Query::parse(self.filter_of(tab));
         let now = chrono::Utc::now();
