@@ -1,6 +1,6 @@
 //! Fictional data for `pane --demo`: lets anyone try the UI, and powers the README screenshots.
 
-use crate::agents::{now_secs, Agent, Origin, State};
+use crate::agents::{now_secs, Agent, Origin, State, Turn};
 use crate::diff;
 use crate::gh::{
     parse_hex, Check, Ci, Comment, Detail, Item, Kind, Label, Rabbit, RabbitThread, Snapshot,
@@ -1066,6 +1066,24 @@ pub fn agents(prs: &[Item], issues: &[Item]) -> Vec<Agent> {
             Some("wrote the section and pushed docs/upload-limits"),
             Some("result: wrote the section and pushed docs/upload-limits"),
         ),
+    ];
+    out[0].thread = vec![
+        Turn {
+            role: "user".into(),
+            text: "Rebase this PR on its base branch and fix any failing checks.".into(),
+        },
+        Turn {
+            role: "assistant".into(),
+            text: "Rebased `mira/upload-rate-limit` onto `main` cleanly. Two checks were failing:\n\n- **unit-tests**: `test_window_rollover` assumed UTC; fixed by freezing the clock in the fixture\n- **integration-tests**: the Redis service was not started for this job, which is a CI config issue, not a code one\n\n```python\ndef window_start(now, size):\n    return now - (now % size)\n```".into(),
+        },
+        Turn {
+            role: "user".into(),
+            text: "Leave the CI config alone, I will handle that. Do the limits follow the API key?".into(),
+        },
+        Turn {
+            role: "assistant".into(),
+            text: "The rate limiter is keyed by API key today, but the upload quota in `billing.py` is per account.\n\nWhich one do you want the limit to follow?\n\nneeds input: should the limit apply per key or per account?".into(),
+        },
     ];
     // The codex run on issue 475 opened PR 479, so it shows under both.
     let linked = find("lumen-api", 479).url.clone();

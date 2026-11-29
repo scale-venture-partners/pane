@@ -173,6 +173,26 @@ are refused.
   A custom source has no resume command unless you configure one.
 - **A running agent** cannot be messaged; wait for it to finish.
 
+## The agent page
+
+Selecting an agent fills the details column with its conversation:
+
+- A fixed top: its title and state, the CLI, repo and branch, and what it is linked to.
+- **The whole conversation**, every message in full and in order, with who said it (`you`, or the
+  CLI) and a `3/12` count. Sessions from Claude Code, Codex and pi are read from their transcript
+  in the background when you select them (the list itself keeps only the end), and again when the
+  session has new activity. Runs pane started show the prompt and the final reply.
+- It **opens at the latest message** and follows new ones while you stay at the bottom; scroll up
+  and it stays where you are. The title says how much is below (`↓ 48 more`) and a scrollbar
+  shows where you are. `↑` `↓` `PgUp` `PgDn` `Home` `End` scroll when the page has focus,
+  `ctrl-d` `ctrl-u` from any column, and the mouse wheel anywhere over it. `]` and `[` jump to the
+  next and previous message.
+- **A reply bar** under it that says whether you can answer: *waiting for your answer, press
+  Enter* when the agent asked a question, *Reply to claude, press Enter* otherwise, and the
+  reason when you cannot (it is still working, or pane cannot message that session). `Enter`,
+  `s` or a click on the bar opens the editor with the message you are answering above it, so you
+  can write the reply while looking at the question.
+
 ## Pinning and marking done
 
 For sessions that live for days. Both are kept per session id in `marks.json` next to the other

@@ -6,7 +6,10 @@ use chrono::Utc;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 
 pub(crate) const DIM: Color = Color::Indexed(245);
@@ -388,11 +391,51 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(Line::from(spans)),
         Rect { height: 1, ..inner },
     );
+    // The message being answered, so the reply is written with it in view.
+    let mut top = inner.y + 2;
+    if let Some((who, text)) = c.quote.as_ref().filter(|_| inner.height >= 16) {
+        let qw = inner.width.saturating_sub(4) as usize;
+        let mut lines = crate::markdown::render(text, qw);
+        let keep = 7.min(inner.height as usize / 3);
+        let cut = lines.len().saturating_sub(keep);
+        lines.drain(..cut);
+        let mut shown = vec![Line::styled(
+            format!(
+                "{who} said{}",
+                if cut > 0 { " (the end of it):" } else { ":" }
+            ),
+            Style::new().bold().fg(Color::Magenta),
+        )];
+        shown.extend(lines.into_iter().map(|l| {
+            let mut spans = vec![Span::styled("▎ ", Color::Magenta)];
+            spans.extend(l.spans);
+            Line::from(spans)
+        }));
+        let h = shown.len() as u16;
+        f.render_widget(
+            Paragraph::new(shown),
+            Rect {
+                x: inner.x + 1,
+                y: top,
+                width: inner.width.saturating_sub(2),
+                height: h,
+            },
+        );
+        top += h + 1;
+        f.render_widget(
+            Paragraph::new(Line::styled("─".repeat(inner.width as usize), DIM)),
+            Rect {
+                y: top - 1,
+                height: 1,
+                ..inner
+            },
+        );
+    }
     let text_area = Rect {
         x: inner.x + 1,
-        y: inner.y + 2,
+        y: top,
         width: inner.width.saturating_sub(2),
-        height: inner.height.saturating_sub(4),
+        height: (inner.y + inner.height).saturating_sub(top + 2),
     };
     c.area
         .fit(text_area.width as usize, text_area.height as usize);
@@ -650,34 +693,165 @@ fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// The details of the selected agent: where it is linked, then its report or conversation.
+/// The page of the selected agent: a fixed top (what it is, what it is linked to), the whole
+/// conversation scrolling beneath it, and a reply bar that says how to answer.
 fn draw_agent_page(f: &mut Frame, app: &mut App, area: Rect) {
     let border = column_border(app, Pane::Detail);
-    let title = app
-        .selected_agent()
-        .map(|a| format!(" Agent · {} ", a.backend))
-        .unwrap_or_else(|| " Agent ".into());
+    let Some(a) = app.selected_agent().cloned() else {
+        f.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(border)
+                .title(Line::styled(" Agent ", Style::new().bold())),
+            area,
+        );
+        app.detail_area = area;
+        app.reply_area = Rect::default();
+        return;
+    };
+    app.detail_area = area;
+    let inner = Block::bordered().inner(area);
+    if inner.width < 12 || inner.height < 6 {
+        f.render_widget(Block::bordered().border_style(border), area);
+        app.reply_area = Rect::default();
+        return;
+    }
+    if app.agent_page.as_deref() != Some(a.id.as_str()) {
+        app.agent_page = Some(a.id.clone());
+        app.detail_scroll = u16::MAX;
+    }
+    let now = agents::now_secs();
+    let mut head = detail::agent_header(&a, app.spinner(), now, inner.width as usize);
+    head.extend(
+        linked_lines(app, inner.width as usize)
+            .into_iter()
+            .filter(|l| !l.spans.is_empty()),
+    );
+    let reply_h: u16 = if inner.height >= 14 { 3 } else { 1 };
+    let head_h = (head.len() as u16 + 1).min(inner.height.saturating_sub(reply_h + 3));
+    head.truncate(usize::from(head_h.saturating_sub(1)));
+    let top = Rect {
+        height: head_h.saturating_sub(1),
+        ..inner
+    };
+    let rule = Rect {
+        y: inner.y + head_h.saturating_sub(1),
+        height: 1,
+        ..inner
+    };
+    let reply = Rect {
+        y: inner.y + inner.height - reply_h,
+        height: reply_h,
+        ..inner
+    };
+    let body = Rect {
+        y: inner.y + head_h,
+        height: inner.height - head_h - reply_h,
+        ..inner
+    };
+    let text_area = Rect {
+        width: body.width.saturating_sub(1),
+        ..body
+    };
+
+    let t = app.transcript_for(&a, text_area.width);
+    let max = t.rows.saturating_sub(text_area.height);
+    let at_bottom = app.detail_scroll >= app.agent_max_scroll;
+    let scroll = if at_bottom {
+        max
+    } else {
+        app.detail_scroll.min(max)
+    };
+    app.detail_scroll = scroll;
+    app.agent_max_scroll = max;
+    app.turn_rows = t.turn_rows.clone();
+
+    let position = if max == 0 {
+        String::new()
+    } else if scroll < max {
+        format!(" ↓ {} more · End jumps to the latest ", max - scroll)
+    } else {
+        " latest ".to_string()
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(border)
-        .title(Line::styled(title, Style::new().bold()));
-    let inner = block.inner(area);
-    app.detail_area = area;
+        .title(Line::styled(
+            format!(" Agent · {} ", a.backend),
+            Style::new().bold(),
+        ))
+        .title(Line::styled(position, DIM).right_aligned());
     f.render_widget(block, area);
-    let Some(a) = app.selected_agent() else {
-        return;
+    f.render_widget(Paragraph::new(head), top);
+    f.render_widget(
+        Paragraph::new(Line::styled("─".repeat(rule.width as usize), DIM)),
+        rule,
+    );
+    f.render_widget(
+        Paragraph::new(Text::from(t.lines.clone()))
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        text_area,
+    );
+    if max > 0 {
+        let mut state = ScrollbarState::new(usize::from(t.rows))
+            .viewport_content_length(usize::from(text_area.height))
+            .position(usize::from(scroll));
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .style(Style::new().fg(DIM)),
+            body,
+            &mut state,
+        );
+    }
+    draw_reply_bar(f, app, &a, reply);
+}
+
+/// The strip under an agent's conversation: whether and how you can answer it.
+fn draw_reply_bar(f: &mut Frame, app: &mut App, a: &Agent, area: Rect) {
+    let blocked = app.message_block(a);
+    let (color, line) = match (&blocked, a.state) {
+        (Some(why), _) => (DIM, Line::styled(why.clone(), DIM)),
+        (None, State::NeedsInput) => (
+            Color::Yellow,
+            Line::from(vec![
+                Span::styled("› ", Style::new().bold().fg(Color::Yellow)),
+                Span::styled(
+                    format!("{} is waiting for your answer.  ", a.backend),
+                    Style::new().bold().fg(Color::Yellow),
+                ),
+                Span::styled("Press Enter to reply", Style::new().bold()),
+            ]),
+        ),
+        (None, _) => (
+            Color::Cyan,
+            Line::from(vec![
+                Span::styled("› ", Style::new().bold().fg(Color::Cyan)),
+                Span::styled(format!("Reply to {}.  ", a.backend), Style::new().fg(DIM)),
+                Span::styled("Press Enter", Style::new().bold()),
+            ]),
+        ),
     };
-    let mut lines = linked_lines(app, inner.width as usize);
-    lines.extend(detail::agent_section(
-        a,
-        app.spinner(),
-        agents::now_secs(),
-        inner.width as usize,
-    ));
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let total = p.line_count(inner.width) as u16;
-    app.detail_scroll = app.detail_scroll.min(total.saturating_sub(inner.height));
-    f.render_widget(p.scroll((app.detail_scroll, 0)), inner);
+    app.reply_area = area;
+    if area.height >= 3 {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(color)
+            .title_bottom(
+                Line::styled(
+                    " e rename · d done · * pin · [ ] messages · End latest ",
+                    DIM,
+                )
+                .right_aligned(),
+            );
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        f.render_widget(Paragraph::new(line), inner);
+    } else {
+        f.render_widget(Paragraph::new(line), area);
+    }
 }
 
 fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1471,6 +1645,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("/", "filter the focused column"),
         ("esc", "clear the filter / back to the list"),
         ("space b", "scroll the details (page)"),
+        (
+            "ctrl-d ctrl-u",
+            "scroll an agent's conversation by half a page, from any column",
+        ),
         ("< >  , .", "shrink / grow the focused column"),
         ("drag", "a column border to resize"),
         ("n", "new agent on the selected issue or PR"),
@@ -1491,7 +1669,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("y", "copy URL"),
         ("f", "open first failing check"),
         ("d", "jump to diff (PR details)"),
-        ("] [", "next / previous file in diff"),
+        (
+            "] [",
+            "next / previous file in a diff, or message in an agent's conversation",
+        ),
         ("a", "approve PR (confirm)"),
         ("m", "merge PR (confirm)"),
         ("w", "toggle draft / ready for review (confirm)"),
@@ -1990,7 +2171,10 @@ mod tests {
         let out = render(&mut app, 220, 40);
         assert!(out.contains("Agent · codex"));
         assert!(out.contains("running"));
-        assert!(out.contains("› rebase and fix checks"));
+        assert!(
+            out.contains("you") && out.contains("rebase and fix checks"),
+            "the prompt is the first message: {out}"
+        );
         assert!(out.contains("1 running"), "header counts running agents");
         assert!(out.contains("── Linked"), "{out}");
         assert!(out.contains("tool#1"), "the page names the PR it works on");
@@ -2032,28 +2216,37 @@ mod tests {
         let id = app.agents[0].id.clone();
         app.select_agent(id);
         let out = render(&mut app, 130, 40);
-        assert!(out.contains("✗ failed"));
+        assert!(out.contains("✗ ") && out.contains("failed"), "{out}");
         assert!(out.contains("no local clone of o/r found"));
         assert!(out.contains("the agent printed nothing"));
 
         app.agents[0].state = State::NeedsInput;
         app.agents[0].error = None;
         let out = render(&mut app, 130, 40);
-        assert!(out.contains("needs input · press s to answer"));
+        assert!(out.contains("waiting for you"), "{out}");
+        assert!(
+            out.contains("is waiting for your answer") && out.contains("Press Enter to reply"),
+            "the reply bar says how to answer: {out}"
+        );
     }
 
     #[tokio::test]
-    async fn long_replies_are_cut_with_a_pointer_to_the_log() {
+    async fn a_long_reply_opens_at_the_latest_and_scrolls_back_to_the_start() {
         let mut app = app_with_detail(&sample_diff(2));
         let mut a = agent_for("x", State::Done);
         a.summary = Some((0..60).map(|n| format!("line number {n}\n\n")).collect());
         app.agents.push(a);
         let id = app.agents[0].id.clone();
         app.select_agent(id);
+        let out = render(&mut app, 130, 40);
+        assert!(out.contains("line number 59"), "opens on the latest: {out}");
+        assert!(!out.contains("line number 0\n"), "{out}");
+        assert!(out.contains("latest"), "the title says it is at the end");
         app.detail_scroll = 0;
-        let out = render(&mut app, 130, 60);
-        assert!(out.contains("rest of the reply is in the log"));
+        let out = render(&mut app, 130, 40);
+        assert!(out.contains("line number 0"), "{out}");
         assert!(!out.contains("line number 59"));
+        assert!(out.contains("more"), "the title counts what is below");
     }
 
     #[tokio::test]
@@ -2726,5 +2919,179 @@ mod tests {
         app.set_pane(Pane::Issues);
         let out = render(&mut app, 100, 12);
         assert!(out.contains("✎ 3"), "{out}");
+    }
+
+    use crate::app::Msg;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            code,
+            KeyModifiers::NONE,
+        ))));
+    }
+
+    fn talky_agent() -> Agent {
+        let mut a = agent_for("fix the build", State::NeedsInput);
+        a.external = true;
+        a.session = Some("sess".into());
+        a.thread = (0..12)
+            .flat_map(|n| {
+                [
+                    crate::agents::Turn {
+                        role: "user".into(),
+                        text: format!("question number {n}"),
+                    },
+                    crate::agents::Turn {
+                        role: "assistant".into(),
+                        text: format!("answer number {n}\n\nwith a second paragraph"),
+                    },
+                ]
+            })
+            .collect();
+        a
+    }
+
+    #[tokio::test]
+    async fn the_whole_thread_is_shown_and_brackets_jump_between_messages() {
+        let mut app = app_with_detail(&sample_diff(2));
+        app.agents.push(talky_agent());
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        let out = render(&mut app, 220, 40);
+        assert!(
+            out.contains("answer number 11"),
+            "opens on the latest: {out}"
+        );
+        assert!(!out.contains("question number 0"));
+        press(&mut app, KeyCode::Char('['));
+        let a = render(&mut app, 220, 40);
+        assert!(a.contains("24/24") || a.contains("23/24"), "{a}");
+        app.detail_scroll = 0;
+        let top = render(&mut app, 220, 40);
+        assert!(top.contains("question number 0"), "{top}");
+        press(&mut app, KeyCode::Char(']'));
+        let next = render(&mut app, 220, 40);
+        assert!(next.contains("2/24"), "] moves to the next message: {next}");
+    }
+
+    #[tokio::test]
+    async fn ctrl_d_and_ctrl_u_scroll_the_thread_from_the_agents_column() {
+        let mut app = app_with_detail(&sample_diff(2));
+        app.agents.push(talky_agent());
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        render(&mut app, 220, 40);
+        let bottom = app.detail_scroll;
+        assert!(bottom > 0);
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        ))));
+        render(&mut app, 220, 40);
+        assert!(app.detail_scroll < bottom, "half a page up");
+        app.update(Msg::Term(Event::Key(KeyEvent::new(
+            KeyCode::Char('d'),
+            KeyModifiers::CONTROL,
+        ))));
+        render(&mut app, 220, 40);
+        assert_eq!(app.detail_scroll, bottom, "and back down");
+    }
+
+    #[tokio::test]
+    async fn a_page_left_at_the_bottom_follows_new_messages_and_one_scrolled_up_stays() {
+        let mut app = app_with_detail(&sample_diff(2));
+        app.agents.push(talky_agent());
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        render(&mut app, 220, 40);
+        app.agents[0].thread.push(crate::agents::Turn {
+            role: "assistant".into(),
+            text: "a brand new reply".into(),
+        });
+        app.agents[0].started_at += 1;
+        let out = render(&mut app, 220, 40);
+        assert!(out.contains("a brand new reply"), "follows: {out}");
+        app.detail_scroll = 3;
+        render(&mut app, 220, 40);
+        app.agents[0].thread.push(crate::agents::Turn {
+            role: "assistant".into(),
+            text: "another newer reply".into(),
+        });
+        app.agents[0].started_at += 1;
+        let out = render(&mut app, 220, 40);
+        assert!(!out.contains("another newer reply"), "does not jump: {out}");
+        assert_eq!(app.detail_scroll, 3);
+    }
+
+    #[tokio::test]
+    async fn the_reply_bar_explains_every_state_and_enter_on_the_page_replies_to_that_agent() {
+        let mut app = app_with_detail(&sample_diff(2));
+        let mut a = talky_agent();
+        a.state = State::Done;
+        app.cfg.agents.insert(
+            "codex".into(),
+            crate::config::AgentCmd {
+                command: vec!["codex".into()],
+                resume: Some(vec!["codex".into(), "{session}".into(), "{prompt}".into()]),
+            },
+        );
+        app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        let out = render(&mut app, 220, 40);
+        assert!(
+            out.contains("Reply to codex") && out.contains("Press Enter"),
+            "{out}"
+        );
+        app.agents[0].state = State::Running;
+        let out = render(&mut app, 220, 40);
+        assert!(out.contains("you can reply when it finishes"), "{out}");
+        app.agents[0].state = State::Done;
+        app.set_pane(Pane::Detail);
+        press(&mut app, KeyCode::Enter);
+        let Mode::Compose(c) = &app.mode else {
+            panic!("Enter on the page opens the reply editor");
+        };
+        assert!(c.title.contains("codex"), "{}", c.title);
+        let (who, text) = c.quote.clone().expect("the last reply is quoted");
+        assert_eq!(who, "codex");
+        assert!(text.contains("answer number 11"));
+        let out = render(&mut app, 220, 50);
+        assert!(
+            out.contains("codex said") && out.contains("answer number 11"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clicking_the_reply_bar_opens_the_editor() {
+        let mut app = app_with_detail(&sample_diff(2));
+        let mut a = talky_agent();
+        a.state = State::Done;
+        app.cfg.agents.insert(
+            "codex".into(),
+            crate::config::AgentCmd {
+                command: vec!["codex".into()],
+                resume: Some(vec!["codex".into(), "{session}".into(), "{prompt}".into()]),
+            },
+        );
+        app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        render(&mut app, 220, 40);
+        let r = app.reply_area;
+        assert!(r.height > 0);
+        app.update(Msg::Term(Event::Mouse(
+            ratatui::crossterm::event::MouseEvent {
+                kind: ratatui::crossterm::event::MouseEventKind::Down(
+                    ratatui::crossterm::event::MouseButton::Left,
+                ),
+                column: r.x + 3,
+                row: r.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        )));
+        assert!(matches!(app.mode, Mode::Compose(_)));
     }
 }

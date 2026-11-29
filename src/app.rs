@@ -4,6 +4,7 @@ mod inference;
 mod judging;
 mod marking;
 pub mod nav;
+mod thread;
 mod titles;
 
 pub use dispatch::Target;
@@ -65,6 +66,8 @@ pub enum Msg {
     Linear(Result<Vec<Item>, String>),
     /// A model judgment finished.
     Judged(crate::judgments::Done),
+    /// The whole conversation of an agent was read: its id, the activity it was read at, the turns.
+    Thread(String, u64, Vec<crate::agents::Turn>),
 }
 
 /// Which of the three columns has the keyboard.
@@ -173,6 +176,18 @@ pub struct App {
     import_error: Option<String>,
     linear_error: Option<String>,
     judging: Option<judging::Judging>,
+    /// Whole conversations read for agents, by agent id.
+    threads: HashMap<String, thread::Loaded>,
+    thread_loading: HashSet<String>,
+    transcript_cache: Option<thread::TranscriptCache>,
+    /// The agent whose page was drawn last, and how far its page could scroll then; a page the
+    /// user left at the bottom follows new messages.
+    pub agent_page: Option<String>,
+    pub agent_max_scroll: u16,
+    /// Where the reply bar was drawn, for clicks.
+    pub reply_area: Rect,
+    /// Where each message of the agent on screen starts, for `[` and `]`.
+    pub turn_rows: Vec<u16>,
     /// Pins and done marks, by agent id.
     marks: crate::marks::Marks,
     /// Pinned ids, shared with the background session import.
@@ -291,6 +306,13 @@ impl App {
             import_error: None,
             linear_error: None,
             judging: None,
+            threads: HashMap::new(),
+            thread_loading: HashSet::new(),
+            transcript_cache: None,
+            agent_page: None,
+            agent_max_scroll: 0,
+            reply_area: Rect::default(),
+            turn_rows: vec![],
             marks: crate::marks::Marks::default(),
             pinned_shared: Arc::new(std::sync::Mutex::new(HashSet::new())),
             inferred: HashMap::new(),
@@ -630,6 +652,7 @@ impl App {
                 | Msg::Viewer(_)
                 | Msg::Detail(..)
                 | Msg::Diff(..)
+                | Msg::Thread(..)
         );
         match msg {
             Msg::Term(Event::Key(k)) if k.kind == KeyEventKind::Press => self.on_key(k),
@@ -728,6 +751,7 @@ impl App {
             Msg::Sessions(list, errors) => self.on_sessions(list, errors),
             Msg::Linear(r) => self.on_linear(r),
             Msg::Judged(d) => self.on_judged(d),
+            Msg::Thread(id, stamp, turns) => self.on_thread(id, stamp, turns),
         }
         if relinks {
             self.recompute_linked();
@@ -953,6 +977,8 @@ impl App {
         }
         if let Some(url) = self.check_url_at(pos) {
             self.open_link(&url);
+        } else if self.on_agent_page() && self.reply_area.contains(pos) {
+            self.talk();
         } else if self.agent_area.contains(pos) {
             let row = self.agent_state.offset() + (pos.y - self.agent_area.y) as usize;
             if let Some(Some(id)) = self.agent_row_ids.get(row).cloned() {
@@ -1220,6 +1246,14 @@ impl App {
             KeyCode::Char(c) if c.is_ascii_alphabetic() => KeyCode::Char(c.to_ascii_lowercase()),
             other => other,
         };
+        if k.modifiers.contains(KeyModifiers::CONTROL) && self.on_agent_page() {
+            let half = i32::from(self.detail_area.height / 2).max(3);
+            match code {
+                KeyCode::Char('d') => return self.scroll_page(half),
+                KeyCode::Char('u') => return self.scroll_page(-half),
+                _ => {}
+            }
+        }
         match code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
@@ -1234,14 +1268,14 @@ impl App {
             KeyCode::End => self.move_focused(isize::MAX / 2),
             KeyCode::PageDown | KeyCode::Char(' ') => {
                 if self.pane == Pane::Detail {
-                    self.detail_scroll = self.detail_scroll.saturating_add(10);
+                    self.scroll_page(10);
                 } else {
                     self.move_focused(page);
                 }
             }
             KeyCode::PageUp | KeyCode::Char('b') => {
                 if self.pane == Pane::Detail {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(10);
+                    self.scroll_page(-10);
                 } else {
                     self.move_focused(-page);
                 }
@@ -1289,6 +1323,8 @@ impl App {
             }
             KeyCode::Char('f') => self.open_failing_check(),
             KeyCode::Char('d') if self.pane == Pane::Agents => self.toggle_done(),
+            KeyCode::Char(']') if self.on_agent_page() => self.jump_turn(true),
+            KeyCode::Char('[') if self.on_agent_page() => self.jump_turn(false),
             KeyCode::Char('d') if is_pr && self.detail_open => self.detail_scroll = self.diff_row,
             KeyCode::Char(']') if is_pr && self.detail_open => {
                 if let Some(r) = self.file_rows.iter().find(|r| **r > self.detail_scroll) {
@@ -2965,6 +3001,7 @@ mod tests {
             title: String::new(),
             backends: vec!["claude".into(), "codex".into(), "pi".into()],
             chosen: vec![true, false, false],
+            quote: None,
         };
         let on = |c: &dispatch::Compose| c.chosen_names();
         c.cycle(true);

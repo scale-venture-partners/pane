@@ -40,20 +40,55 @@ pub struct Raw {
     pub branch: Option<String>,
 }
 
+/// The whole conversation, for the session on screen: more messages, each kept longer.
+const FULL_TURNS: usize = 2000;
+const FULL_TURN_CHARS: usize = 30_000;
+const FULL_TAIL_BYTES: u64 = 64 * 1024 * 1024;
+
+thread_local! {
+    /// How many messages `push_turn` keeps and how much of each; the list view keeps few.
+    static LIMITS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((MAX_TURNS, TURN_CHARS)) };
+}
+
 /// Adds a message to a conversation, keeping only the last few.
 fn push_turn(turns: &mut Vec<Turn>, role: &str, text: &str) {
     let text = text.trim();
     if text.is_empty() {
         return;
     }
-    let text: String = text.chars().take(TURN_CHARS).collect();
+    let (max_turns, max_chars) = LIMITS.with(std::cell::Cell::get);
+    let text: String = text.chars().take(max_chars).collect();
     turns.push(Turn {
         role: role.into(),
         text,
     });
-    if turns.len() > MAX_TURNS {
+    if turns.len() > max_turns {
         turns.remove(0);
     }
+}
+
+/// Runs `f` with the limits of a whole-conversation read, on this thread only.
+fn with_full_limits<T>(f: impl FnOnce() -> T) -> T {
+    let before = LIMITS.with(|l| l.replace((FULL_TURNS, FULL_TURN_CHARS)));
+    let out = f();
+    LIMITS.with(|l| l.set(before));
+    out
+}
+
+/// A session's whole conversation, read from its own transcript file. Sources that give the
+/// conversation inline (custom ones) have nothing to read here.
+pub fn full_thread(backend: &str, path: &Path) -> Vec<Turn> {
+    with_full_limits(|| match backend {
+        "claude" => claude_turns_in(path, FULL_TAIL_BYTES),
+        "codex" => parse_codex_file(path, now_secs(), Path::new(""))
+            .map(|r| r.turns)
+            .unwrap_or_default(),
+        "pi" => parse_pi_file(path, now_secs(), Path::new(""))
+            .map(|r| r.turns)
+            .unwrap_or_default(),
+        _ => vec![],
+    })
 }
 
 fn text_of(v: &Value) -> Option<String> {
@@ -139,12 +174,17 @@ pub fn parse_claude(text: &str) -> Result<Vec<Raw>, String> {
 /// The last messages of a Claude Code transcript (`<project>/<session>.jsonl`), read from the end
 /// of the file. Injected context, tool results and sub-agent chatter are left out.
 pub fn claude_turns(path: &Path) -> Vec<Turn> {
+    claude_turns_in(path, TAIL_BYTES)
+}
+
+/// As `claude_turns`, reading at most the last `tail_bytes` of the file.
+fn claude_turns_in(path: &Path, tail_bytes: u64) -> Vec<Turn> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else {
         return vec![];
     };
     let len = f.metadata().map_or(0, |m| m.len());
-    let start = len.saturating_sub(TAIL_BYTES);
+    let start = len.saturating_sub(tail_bytes);
     let mut bytes = vec![];
     if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut bytes).is_err() {
         return vec![];
@@ -886,6 +926,43 @@ mod tests {
             State::Done
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_whole_conversation_can_be_read_where_the_list_keeps_only_the_end() {
+        let dir = scratch("full-thread");
+        let lines: Vec<String> = (0..30)
+            .map(|n| {
+                format!(r#"{{"type":"user","message":{{"role":"user","content":"message {n}"}}}}"#)
+            })
+            .collect();
+        let p = dir.join("s.jsonl");
+        std::fs::write(&p, lines.join("\n")).unwrap();
+        assert_eq!(claude_turns(&p).len(), MAX_TURNS);
+        let full = full_thread("claude", &p);
+        assert_eq!(full.len(), 30);
+        assert_eq!(full[0].text, "message 0");
+        assert_eq!(
+            claude_turns(&p).len(),
+            MAX_TURNS,
+            "reading it in full does not change the list's limit"
+        );
+        assert!(full_thread("someone-else", &p).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_very_long_message_is_kept_far_longer_in_the_full_read() {
+        let dir = scratch("full-long");
+        let body = "x".repeat(10_000);
+        let line = format!(
+            r#"{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"{body}"}}]}}}}"#
+        );
+        let p = dir.join("s.jsonl");
+        std::fs::write(&p, line).unwrap();
+        assert_eq!(claude_turns(&p)[0].text.len(), TURN_CHARS);
+        assert_eq!(full_thread("claude", &p)[0].text.len(), 10_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
