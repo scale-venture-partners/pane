@@ -77,11 +77,13 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | `Tab` / `Shift+Tab` | next / previous of issues → agents → PRs |
 | `1` `2` `3` | jump to issues, agents, PRs |
 | `z` | **focus**: narrow every column to the selected issue, agent or PR and what is linked to it; `z` or `Esc` shows everything again |
+| `e` | rename the selected agent (needs nothing configured) |
+| `v` | cycle the issues view: attention, team, state, priority, recent |
 | `g` | **go to**: search issues, agents and PRs; with nothing typed, what is linked to the selection |
 | `p` | next agent that needs input |
 | `n` | new agent on the selected PR or issue: opens a prompt editor |
 | `s` | message the agent on this row or PR (never starts a new one) |
-| `/` | filter the focused column by text (agents have their own filter) |
+| `/` | filter the focused column; issues take terms such as `state:review team:SCA assignee:me is:linked age:<7d` (see [`docs/judge.md`](docs/judge.md)) |
 | `i` | only my items |
 | `u` `F5` | update now |
 | `o` `y` | open in browser, copy URL |
@@ -152,6 +154,14 @@ SCA = "my-org/my-repo"       # where agents work for a team's issues
 - **Filters:** `i` (only mine) counts the issues assigned to you for Linear, and `/` filters by identifier and title like any other row.
 - **Needs:** `curl`, and a Linear API key (Linear: Settings → Security & access → Personal API keys).
 
+## Model judgments
+
+An optional `[judge]` table lets a small model title sessions, guess which PR or issue a session is about (shown as `inferred 82%`, never trusted for actions) and tag issues by kind. It is off by default and sends session text and item titles to OpenAI when on; see [`docs/judge.md`](docs/judge.md) for exactly what, the issue views and the search terms.
+
+```toml
+[judge]
+```
+
 ## Agents
 
 An agent is any coding CLI that takes a prompt, works in a directory and prints a final message. pane runs them in the background and keeps them next to the PRs and issues they work on. See [`docs/agents.md`](docs/agents.md) for the design.
@@ -197,6 +207,7 @@ When a run ends, pane refreshes that item's checks, reviews and diff right away 
 ## Security and privacy
 
 - pane talks to GitHub through your `gh` login and, if you turn it on, to Linear with an API key that it reads from an environment variable or a command at each refresh. It has no telemetry and stores no credentials. Linear requests go through `curl`, with the key passed on stdin so it never appears in the process list.
+- If you turn on `[judge]`, pane also sends text to OpenAI with a key from `$OPENAI_API_KEY`: session first messages and latest replies, and PR and issue titles, repo names and labels. [`docs/judge.md`](docs/judge.md) lists it. Nothing is sent unless `[judge]` is in your config; answers are cached in `~/.local/state/pane/judgments.json`.
 - Links are opened only if they are `http://` or `https://`; anything else in a check or PR URL is refused.
 - **Agents run autonomously on content you did not write.** A PR's or issue's title, description, comments and code can contain text aimed at steering the agent. pane tells it to treat that content as untrusted, and the `claude` and `codex` presets run in a restricted permission mode (the `pi` preset runs with whatever your own pi settings allow), but none of this is a guarantee. Use agents on PRs you trust, and review what they pushed. Keep `claude_worktree = true` (the default) so a bad run cannot touch your working copy.
 - Run logs in `~/.local/state/pane/logs/` contain the full prompt and the agent's output, and agent records in `~/.local/state/pane/agents/` contain the prompt.

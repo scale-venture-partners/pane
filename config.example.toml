@@ -69,3 +69,12 @@ repo_roots = ["~/code", "~/src"]
 # teams = ["SCA"]
 # [linear.team_repos]
 # SCA = "my-org/my-repo"
+
+# Model judgments: session titles, guessed links and a kind for each issue. Off without this
+# table; it sends session text and item titles to the provider (see docs/judge.md). Keep it last.
+# [judge]
+# provider = "openai"
+# api_key_env = "OPENAI_API_KEY"
+# decide_model = "gpt-6-luna"
+# write_model = "gpt-5.4-nano"
+# max_per_cycle = 40

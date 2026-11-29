@@ -529,6 +529,16 @@ mod tests {
     }
 
     #[test]
+    fn judge_is_off_without_its_table_and_on_with_defaults_for_an_empty_one() {
+        assert!(Config::default().judge.is_none());
+        let c: Config = toml::from_str("[judge]").unwrap();
+        let j = c.judge.unwrap();
+        assert_eq!(j.provider, "openai");
+        assert_eq!(j.api_key_env, "OPENAI_API_KEY");
+        assert!(toml::from_str::<Config>("[judge]\nbogus = 1").is_err());
+    }
+
+    #[test]
     fn a_linear_table_turns_linear_on_with_sensible_defaults() {
         assert!(Config::default().linear.is_none());
         let c: Config =
