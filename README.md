@@ -11,7 +11,7 @@ A keyboard-first terminal dashboard that links your issues, the coding-agent ses
 pane is four columns in the order of the work: **issues → agents → PRs**, then the **details** of whatever is selected. Selecting an item in any column moves the others to what is linked to it, `z` narrows every column to that chain, and `g` searches across all three.
 
 - **Issues** from GitHub and, optionally, Linear, with views (`v`) that put what needs attention first and hide the stale backlog, foldable groups, and search terms such as `state:review team:SCA assignee:me is:linked age:<7d`. See [Model judgments](#model-judgments) for the optional model-assisted parts.
-- **Agents:** the sessions you started in Claude Code, Codex and pi, plus the runs pane starts itself, in one inbox grouped as Pinned, Needs input, Ready for review, Running and Done. Message one, start runs on several CLIs at once, rename them with `e`.
+- **Agents:** the sessions you started in Claude Code, Codex and pi, plus the runs pane starts itself, in one inbox grouped as Pinned, Needs input, Ready for review, Running and Done. Open one and read its whole conversation, scroll it, and reply from the reply bar underneath (`Enter`); start runs on several CLIs at once and rename them with `e`.
 - **PRs**, grouped by repo, most recently active first, with the signals below.
 - PR details are laid out as a card: state, review, CI and merge badges, branch chips, a `+/−` size bar, a check progress bar, rendered Markdown descriptions and comments (headings, lists, tasks, code blocks, links), and a diff with a file summary, line-number gutters and tinted added/removed rows.
 - Per PR at a glance: CI state `●`, review state `✓ ✗ ○`, draft `◇`.
@@ -103,7 +103,8 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | `o` `y` | open in browser, copy URL |
 | `f` | open the first failing check |
 | `d` | jump to the diff (PR details) |
-| `]` `[` | next / previous file in the diff |
+| `]` `[` | next / previous file in the diff, or message in an agent's conversation |
+| `ctrl-d` `ctrl-u` | scroll an agent's conversation half a page, from any column |
 | `a` `m` `x` `w` | approve, merge, close, toggle draft / ready for review (each confirms; the footer shows `w draft` or `w ready`). In the agents column `x` stops a running agent or dismisses a finished one |
 | `c` | comment |
 | `r` | repair: run an agent on the PR (edit the prompt, Enter to run) |

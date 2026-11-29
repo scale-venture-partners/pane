@@ -34,7 +34,7 @@ shot() {
 shot overview
 shot focus 2 z
 shot issues 1 v v
-shot agent 2 j j j
+shot agent 2
 shot description 3 space space
 shot diff 3 d "]" "]"
 shot coderabbit 3 t

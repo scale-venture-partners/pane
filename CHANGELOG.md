@@ -4,6 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+- The agent page is now the whole conversation, not its last few messages: every message in full with who said it, opening at the latest, scrollable (keys, wheel, scrollbar, `ctrl-d`/`ctrl-u`, `]`/`[` between messages) and following new messages. A fixed header shows the state and links, and a reply bar says how to answer (`Enter`, `s` or a click); the reply editor shows the message being answered. `Enter` on the page replies to the agent shown, not to its PR's agent.
+
 ### Added
 - Agents column: `d` marks a session done (it moves to Done and stops counting as waiting on you until it has new activity) and `*` pins it to a Pinned group at the top, for long-lived sessions. Pinned imported sessions stay listed past `import_days`. Both are remembered across restarts.
 

@@ -26,6 +26,8 @@ pub struct Compose {
     pub title: String,
     pub backends: Vec<String>,
     pub chosen: Vec<bool>,
+    /// What is being replied to: who said it and the text, shown above the editor.
+    pub quote: Option<(String, String)>,
 }
 
 impl Compose {
@@ -320,6 +322,7 @@ impl App {
                     title: format!("New agent on {}", item.short()),
                     backends,
                     chosen,
+                    quote: None,
                 }));
             }
         }
@@ -592,6 +595,7 @@ impl App {
         }
         self.apply_marks();
         self.refresh_titles();
+        self.ensure_thread();
     }
 
     /// Loads the saved agents and re-attaches to runs that were still going when pane last quit.
@@ -640,7 +644,7 @@ impl App {
     /// `Enter`: talk to the selected agent. On a PR or issue that is its agent, or, with none,
     /// a new agent for the item.
     pub fn talk(&mut self) {
-        if self.pane == Pane::Agents {
+        if self.subject_pane() == Pane::Agents {
             self.message_agent(self.agent_sel.clone());
             return;
         }
@@ -655,7 +659,7 @@ impl App {
 
     /// `s`: message the agent here; never starts a new one.
     pub fn message_only(&mut self) {
-        let id = if self.pane == Pane::Agents {
+        let id = if self.subject_pane() == Pane::Agents {
             self.agent_sel.clone()
         } else {
             self.selected_item().and_then(|i| self.best_agent_for(&i))
@@ -667,34 +671,44 @@ impl App {
         self.message_agent(id);
     }
 
+    /// Why this agent cannot be messaged right now, or `None` when it can.
+    pub fn message_block(&self, a: &Agent) -> Option<String> {
+        if a.is_running() {
+            return Some(format!(
+                "{} is still working: you can reply when it finishes",
+                a.backend
+            ));
+        }
+        if !a.external {
+            return None;
+        }
+        let resumable = a.session.is_some() && self.cfg.resume_command(&a.backend).is_some();
+        if resumable || self.cfg.is_remote(&a.backend) {
+            return None;
+        }
+        let b = &a.backend;
+        Some(if a.session.is_none() {
+            "that session has no id to message it by".to_string()
+        } else {
+            format!("pane cannot message {b} sessions: add `resume = [...]` to [agents.{b}]")
+        })
+    }
+
     fn message_agent(&mut self, id: Option<String>) {
         let Some(a) = id.and_then(|id| self.agents.iter().find(|a| a.id == id)) else {
             self.set_status("select an agent first", true);
             return;
         };
-        if a.is_running() {
-            let backend = a.backend.clone();
-            self.set_status(
-                format!("{backend} is still working: message it when it finishes"),
-                true,
-            );
+        if let Some(why) = self.message_block(a) {
+            self.set_status(why, true);
             return;
         }
-        if a.external {
-            let resumable = a.session.is_some() && self.cfg.resume_command(&a.backend).is_some();
-            if !resumable && !self.cfg.is_remote(&a.backend) {
-                let b = a.backend.clone();
-                let text = if a.session.is_none() {
-                    "that session has no id to message it by".to_string()
-                } else {
-                    format!(
-                        "pane cannot message {b} sessions: add `resume = [...]` to [agents.{b}]"
-                    )
-                };
-                self.set_status(text, true);
-                return;
-            }
-        }
+        let quote = self
+            .agent_turns(a)
+            .iter()
+            .rev()
+            .find(|t| t.role != "user")
+            .map(|t| (a.backend.clone(), t.text.clone()));
         let verb = if a.state == State::NeedsInput {
             "Answer"
         } else {
@@ -711,6 +725,7 @@ impl App {
             title: format!("{verb} {} · {what}", a.backend),
             backends: vec![a.backend.clone()],
             chosen: vec![true],
+            quote,
         }));
     }
 

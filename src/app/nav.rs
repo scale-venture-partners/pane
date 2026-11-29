@@ -604,6 +604,7 @@ impl App {
             Pane::Detail => self.show_agent,
             _ => false,
         };
+        self.ensure_thread();
         self.ensure_detail();
     }
 

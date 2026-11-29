@@ -1,6 +1,6 @@
 //! Builds the right-hand detail view for a PR or issue as styled lines.
 
-use crate::agents::{Agent, State};
+use crate::agents::{Agent, State, Turn};
 use crate::diff;
 use crate::gh::{Ci, Detail, Item, Kind};
 use crate::markdown;
@@ -8,6 +8,7 @@ use crate::ui::{age, badge, chip, ci_span, gone_color, short_age, short_duration
 use chrono::{DateTime, Utc};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Paragraph, Wrap};
 
 pub struct DetailView {
     pub text: Text<'static>,
@@ -173,8 +174,6 @@ fn stats_line(d: &Detail) -> Line<'static> {
     Line::from(spans)
 }
 
-const REPLY_LINES: usize = 14;
-
 /// Glyph and color for an agent's state.
 pub fn state_mark(a: &Agent, spinner: &str) -> (String, Color) {
     match a.state {
@@ -190,98 +189,203 @@ fn ago_text(a: &Agent, now: u64) -> String {
     format!("{} ago", short_age(a.age_secs(now)))
 }
 
-/// One agent: progress while it runs, its reply and where to find the rest after.
-pub fn agent_section(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Line<'static>> {
+/// The fixed top of an agent's page: what it is, its state and where it runs.
+pub fn agent_header(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Line<'static>> {
     let (glyph, color) = state_mark(a, spinner);
     let status = match a.state {
-        State::Running if a.external => format!("{glyph} active"),
-        State::Running => format!("{glyph} running {}", short_duration(a.age_secs(now))),
-        State::NeedsInput if a.external => format!("{glyph} waiting for you"),
-        State::NeedsInput => format!("{glyph} needs input · press s to answer"),
-        State::Done if a.kept_worktree.is_some() => {
-            format!("{glyph} done, work left in a worktree")
-        }
-        State::Done => format!("{glyph} done"),
-        State::Failed => format!("{glyph} failed"),
+        State::Running if a.external => "active".to_string(),
+        State::Running => format!("running {}", short_duration(a.age_secs(now))),
+        State::NeedsInput => "waiting for you".to_string(),
+        State::Done if a.kept_worktree.is_some() => "done, work left in a worktree".to_string(),
+        State::Done => "done".to_string(),
+        State::Failed => "failed".to_string(),
     };
-    let mut extra = vec![Span::styled(status, color)];
-    if a.finished_at.is_some() {
-        extra.push(Span::styled(format!("  {}", ago_text(a, now)), DIM));
+    let ago = if a.finished_at.is_some() {
+        format!(" · {}", ago_text(a, now))
+    } else {
+        String::new()
+    };
+    let room = width
+        .saturating_sub(glyph.chars().count() + status.chars().count() + ago.chars().count() + 6);
+    let mut first = vec![
+        Span::styled(format!("{glyph} "), color),
+        Span::styled(
+            crate::ui::truncate(&a.headline(), room.max(8)),
+            Style::new().bold(),
+        ),
+        Span::styled(format!("  {status}"), color),
+    ];
+    if !ago.is_empty() {
+        first.push(Span::styled(ago, DIM));
     }
-    let mut lines = vec![section(&format!("Agent · {}", a.backend), extra, width)];
-    lines.push(Line::from(vec![
-        Span::styled("› ", Color::Magenta),
-        Span::styled(a.prompt.clone(), Style::new().fg(DIM).italic()),
-    ]));
+    let mut lines = vec![Line::from(first)];
+    let mut meta = vec![a.backend.clone()];
+    if !a.origin.repo.is_empty() {
+        meta.push(match &a.branch {
+            Some(b) => format!("{}@{b}", a.origin.repo),
+            None => a.origin.repo.clone(),
+        });
+    }
     if a.external {
-        lines.push(Line::styled("started outside pane", DIM));
+        meta.push("started outside pane".into());
     }
+    if let Some(dir) = a.cwd.as_ref().filter(|_| a.external) {
+        meta.push(dir.display().to_string());
+    }
+    if a.pinned {
+        meta.push("pinned".into());
+    }
+    if a.marked_done {
+        meta.push("marked done".into());
+    }
+    lines.push(Line::styled(
+        crate::ui::truncate(&meta.join(" · "), width),
+        DIM,
+    ));
     if a.state == State::Failed {
         if let Some(e) = &a.error {
             lines.push(Line::styled(e.clone(), Color::Red));
         }
     }
-    if a.external && !a.thread.is_empty() {
-        lines.extend(thread_lines(a, width));
-    } else if !a.is_running() {
-        lines.push(Line::raw(""));
-        match &a.summary {
-            Some(text) => {
-                let md = markdown::render(text, width);
-                let cut = md.len() > REPLY_LINES;
-                lines.extend(md.into_iter().take(REPLY_LINES));
-                if cut {
-                    lines.push(Line::styled("… rest of the reply is in the log", DIM));
+    lines
+}
+
+/// Splits a styled line into lines of at most `width` columns, at spaces where it can, so the
+/// bar in front of a message repeats on every row.
+fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let total: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+    if total <= width {
+        return vec![line];
+    }
+    let mut out: Vec<Line<'static>> = vec![];
+    let mut cur: Vec<Span<'static>> = vec![];
+    let mut used = 0;
+    for span in line.spans {
+        for piece in span.content.split_inclusive(' ') {
+            let mut piece = piece.to_string();
+            loop {
+                let n = piece.chars().count();
+                if used + n <= width || (used == 0 && n <= width) {
+                    used += n;
+                    cur.push(Span::styled(piece, span.style));
+                    break;
                 }
+                if used > 0 {
+                    out.push(Line::from(std::mem::take(&mut cur)));
+                    used = 0;
+                    continue;
+                }
+                let head: String = piece.chars().take(width).collect();
+                let rest: String = piece.chars().skip(width).collect();
+                out.push(Line::from(vec![Span::styled(head, span.style)]));
+                piece = rest;
             }
-            None => lines.push(Line::styled("the agent printed nothing", DIM)),
         }
     }
-    if !a.prs.is_empty() {
-        lines.push(Line::raw(""));
-        for url in &a.prs {
-            lines.push(Line::styled(
-                format!("opened or mentioned: {url}"),
-                Color::Cyan,
-            ));
-        }
+    if !cur.is_empty() {
+        out.push(Line::from(cur));
     }
-    lines.push(Line::raw(""));
-    if let Some(dir) = a.cwd.as_ref().filter(|_| a.external) {
-        lines.push(Line::styled(format!("directory: {}", dir.display()), DIM));
+    out
+}
+
+/// The conversation of one agent, ready to scroll.
+pub struct Transcript {
+    pub lines: Vec<Line<'static>>,
+    /// The wrapped row where each message starts, for jumping between them.
+    pub turn_rows: Vec<u16>,
+    /// Wrapped rows in all.
+    pub rows: u16,
+}
+
+/// Every message of the conversation with who said it, in full, then what is left to say about
+/// the run: pull requests it opened and where its log or session file is.
+pub fn transcript(
+    a: &Agent,
+    turns: &[Turn],
+    loading: bool,
+    spinner: &str,
+    width: usize,
+) -> Transcript {
+    let inner = width.saturating_sub(2).max(10);
+    let mut lines: Vec<Line<'static>> = vec![];
+    let mut turn_rows = vec![];
+    let rows_of = |l: &[Line<'static>]| -> usize {
+        Paragraph::new(Text::from(l.to_vec()))
+            .wrap(Wrap { trim: false })
+            .line_count(width as u16)
+    };
+    let mut rows = 0usize;
+    if loading {
+        lines.push(Line::styled(
+            format!("{spinner} reading the whole conversation…"),
+            DIM,
+        ));
+        rows += 1;
+    }
+    for (n, turn) in turns.iter().enumerate() {
+        let (who, color) = if turn.role == "user" {
+            ("you".to_string(), Color::Cyan)
+        } else {
+            (a.backend.clone(), Color::Magenta)
+        };
+        let bar = Span::styled("▎ ", color);
+        let mut block = vec![Line::from(vec![
+            bar.clone(),
+            Span::styled(who, Style::new().bold().fg(color)),
+            Span::styled(format!("  {}/{}", n + 1, turns.len()), DIM),
+        ])];
+        for l in markdown::render(&turn.text, inner) {
+            for part in wrap_line(l, inner) {
+                let mut spans = vec![bar.clone()];
+                spans.extend(part.spans);
+                block.push(Line::from(spans));
+            }
+        }
+        block.push(Line::raw(""));
+        turn_rows.push(rows.min(usize::from(u16::MAX)) as u16);
+        rows += rows_of(&block);
+        lines.extend(block);
+    }
+    if !a.is_running() && !turns.iter().any(|t| t.role != "user") {
+        lines.push(Line::styled("the agent printed nothing", DIM));
+        rows += 1;
+    }
+    let mut tail: Vec<Line<'static>> = vec![];
+    if a.is_running() {
+        tail.push(Line::styled(
+            format!("{spinner} working…"),
+            Style::new().fg(Color::Magenta),
+        ));
+    }
+    if a.state == State::NeedsInput {
+        tail.push(Line::styled(
+            "↳ waiting for your reply",
+            Style::new().bold().fg(Color::Yellow),
+        ));
+    }
+    for url in &a.prs {
+        tail.push(Line::styled(
+            format!("opened or mentioned: {url}"),
+            Color::Cyan,
+        ));
     }
     if !a.log.as_os_str().is_empty() {
         let what = if a.external { "session file" } else { "log" };
-        lines.push(Line::styled(format!("{what}: {}", a.log.display()), DIM));
+        tail.push(Line::styled(format!("{what}: {}", a.log.display()), DIM));
     }
     if let Some(p) = &a.kept_worktree {
-        lines.push(Line::styled(
+        tail.push(Line::styled(
             format!("worktree kept: {}", p.display()),
             Color::Yellow,
         ));
     }
-    lines
-}
-
-/// The end of an imported session's conversation: who said what, most recent last.
-fn thread_lines(a: &Agent, width: usize) -> Vec<Line<'static>> {
-    let mut lines = vec![];
-    for turn in &a.thread {
-        let (who, color, cap) = if turn.role == "user" {
-            ("you".to_string(), Color::Cyan, 8)
-        } else {
-            (a.backend.clone(), Color::Magenta, REPLY_LINES)
-        };
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(who, Style::new().bold().fg(color)));
-        let md = markdown::render(&turn.text, width);
-        let cut = md.len() > cap;
-        lines.extend(md.into_iter().take(cap));
-        if cut {
-            lines.push(Line::styled("…", DIM));
-        }
+    rows += rows_of(&tail);
+    lines.extend(tail);
+    Transcript {
+        lines,
+        turn_rows,
+        rows: rows.min(usize::from(u16::MAX)) as u16,
     }
-    lines
 }
 
 fn severity_color(severity: &str) -> Color {
@@ -559,6 +663,44 @@ pub fn build(
         check_lines,
         diff_line,
         file_lines,
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    fn text(l: &Line) -> String {
+        l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn a_long_line_wraps_at_spaces_and_keeps_its_styles() {
+        let l = Line::from(vec![
+            Span::raw("alpha beta "),
+            Span::styled("gamma delta", Style::new().bold()),
+        ]);
+        let parts = wrap_line(l, 12);
+        let texts: Vec<String> = parts.iter().map(text).collect();
+        assert_eq!(texts, ["alpha beta ", "gamma delta"]);
+        assert!(parts.iter().all(|p| text(p).chars().count() <= 12));
+        assert!(parts[1].spans[0]
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_word_longer_than_the_width_is_split_and_nothing_is_lost() {
+        let parts = wrap_line(Line::raw("abcdefghijklmnop"), 6);
+        let joined: String = parts.iter().map(text).collect();
+        assert_eq!(joined, "abcdefghijklmnop");
+        assert!(parts.iter().all(|p| text(p).chars().count() <= 6));
+    }
+
+    #[test]
+    fn a_short_line_is_left_alone() {
+        assert_eq!(wrap_line(Line::raw("short"), 80).len(), 1);
     }
 }
 
