@@ -529,7 +529,17 @@ pub fn snapshot() -> Snapshot {
                 source: crate::gh::Source::Linear,
                 ident: ident.into(),
                 mine: true,
-                triage: Default::default(),
+                triage: crate::triage::Triage {
+                    state: state.into(),
+                    stage: match state {
+                        "In Progress" | "In Review" => "started",
+                        "Todo" => "unstarted",
+                        _ => "backlog",
+                    }
+                    .into(),
+                    priority: (number % 4) as u8,
+                    assignee: "mira-k".into(),
+                },
             }
         };
     issues.push(linear(
@@ -555,6 +565,22 @@ pub fn snapshot() -> Snapshot {
         "",
         &[],
         "Todo",
+    ));
+    issues.push(linear(
+        "SCA-1990",
+        "Audit unused feature flags",
+        60 * 24 * 60,
+        "",
+        &[],
+        "Backlog",
+    ));
+    issues.push(linear(
+        "SCA-1985",
+        "Retire the legacy export endpoint",
+        45 * 24 * 60,
+        "",
+        &[],
+        "Backlog",
     ));
     // PRs that close demo issues, so the issue, agent and PR columns link up.
     for (pr, closes) in [

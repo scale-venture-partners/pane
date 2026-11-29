@@ -2,11 +2,11 @@
 name = "pane"
 version = "0.1.0"
 edition = "2021"
-description = "Live terminal dashboard for open GitHub PRs and issues"
+description = "Keyboard-first terminal dashboard linking issues, coding-agent sessions and pull requests"
 license = "MIT"
 repository = "https://github.com/scale-venture-partners/pane"
 readme = "README.md"
-keywords = ["github", "tui", "pull-requests", "issues", "dashboard"]
+keywords = ["github", "tui", "pull-requests", "agents", "dashboard"]
 categories = ["command-line-utilities", "development-tools"]
 rust-version = "1.89"
 exclude = ["docs/screenshots", "scripts", ".github"]

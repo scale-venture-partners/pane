@@ -176,6 +176,9 @@ impl App {
 
     /// Reads the saved matches, and asks for the sessions that have none for their current inputs.
     pub fn refresh_inferred(&mut self) {
+        if self.demo {
+            return;
+        }
         if !self.judge_on() {
             self.inferred.clear();
             return;

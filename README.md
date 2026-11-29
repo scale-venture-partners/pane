@@ -4,11 +4,15 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](Cargo.toml)
 
-A live terminal dashboard for your open GitHub pull requests and issues. Leave it running in a terminal pane all day; it polls GitHub at a polite rate and keeps the list current.
+A keyboard-first terminal dashboard that links your issues, the coding-agent sessions working on them and the pull requests that come out. Leave it running in a terminal pane all day; it polls GitHub (and Linear) at a polite rate and keeps everything current.
 
-![PR list with a pull request card showing badges, reviews and checks](docs/screenshots/overview.png)
+![Issues, agents, PRs and details side by side](docs/screenshots/overview.png)
 
-- PRs and issues in two tabs, grouped by repo, most recently active repo first.
+pane is four columns in the order of the work: **issues → agents → PRs**, then the **details** of whatever is selected. Selecting an item in any column moves the others to what is linked to it, `z` narrows every column to that chain, and `g` searches across all three.
+
+- **Issues** from GitHub and, optionally, Linear, with views (`v`) that put what needs attention first and hide the stale backlog, foldable groups, and search terms such as `state:review team:SCA assignee:me is:linked age:<7d`. See [Model judgments](#model-judgments) for the optional model-assisted parts.
+- **Agents:** the sessions you started in Claude Code, Codex and pi, plus the runs pane starts itself, in one inbox grouped as Needs input, Ready for review, Running and Done. Message one, start runs on several CLIs at once, rename them with `e`.
+- **PRs**, grouped by repo, most recently active first, with the signals below.
 - PR details are laid out as a card: state, review, CI and merge badges, branch chips, a `+/−` size bar, a check progress bar, rendered Markdown descriptions and comments (headings, lists, tasks, code blocks, links), and a diff with a file summary, line-number gutters and tinted added/removed rows.
 - Per PR at a glance: CI state `●`, review state `✓ ✗ ○`, draft `◇`.
 - Stacked PRs are nested: a PR that targets another open PR's branch is shown under that PR with tree connectors (`├─` `└─`), so a stack reads top to bottom. PRs that target anything else, such as `main`, stay at the top level.
@@ -22,10 +26,22 @@ A live terminal dashboard for your open GitHub pull requests and issues. Leave i
 - Merging is guarded against orphaning commits: a PR whose base is not the repo's default branch (or `main`/`master`) can only be merged if an open PR has that base as its head branch, which is the normal case for a stack. If the base's PR was already merged and the stacked PR still targets its old branch, `m` refuses (and the details show `MERGE BLOCKED`) until you retarget it. The check is repeated live against GitHub when you confirm, so a stale list can't get around it.
 - After any action, pane refreshes just that repo (about 3 and 10 seconds later) instead of waiting for the next full refresh; the footer shows the repo's name while it does.
 - Basic actions without leaving the terminal: open in browser, copy URL, comment, approve, merge, close, toggle draft. Anything that writes asks `y/N` first.
-- Filter by text, show only your own items, full mouse support.
+- Filter by text or search terms, show only your own items, full mouse support.
 
 <details>
 <summary>More screenshots</summary>
+
+Focus (`z`) narrows every column to one chain, here an agent waiting on an answer, the issue it came from and its PR:
+
+![Focus on one agent and what is linked to it](docs/screenshots/focus.png)
+
+Issues grouped by state (`v` cycles the views; the default puts what needs attention first and hides old backlog):
+
+![Issues grouped by state](docs/screenshots/issues.png)
+
+An agent's own page, with what it is linked to and its report:
+
+![An agent's details](docs/screenshots/agent.png)
 
 Descriptions and comments render as Markdown:
 
@@ -38,10 +54,6 @@ A diff with a file summary, line numbers and tinted rows:
 CodeRabbit threads and the prompt for Claude:
 
 ![CodeRabbit section and prompt](docs/screenshots/coderabbit.png)
-
-Issues get the same treatment, labels included:
-
-![Issues tab](docs/screenshots/issues.png)
 
 </details>
 

@@ -2229,7 +2229,7 @@ mod tests {
         assert!(out.contains("z or esc shows everything"));
         assert!(out.contains("Agents 1/8"), "{out}");
         assert!(out.contains("PRs 1/16"), "{out}");
-        assert!(out.contains("Issues 1/10"), "its Linear issue");
+        assert!(out.contains("Issues 1/12"), "its Linear issue");
         app.toggle_focus();
         let out = render(&mut app, 235, 40);
         assert!(!out.contains("focus:") && out.contains("PRs 16"));

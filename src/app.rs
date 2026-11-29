@@ -338,7 +338,31 @@ impl App {
         self.diffs = diffs.into_iter().map(|(k, v)| (k, (now, v))).collect();
         self.last_ok = Some(now);
         self.loading = false;
+        self.recompute_linked();
+        self.demo_guess();
         self.ensure_selection();
+    }
+
+    /// Gives the first session with no certain link a generated title and an inferred PR in its
+    /// repo, so the demo shows what `[judge]` adds.
+    fn demo_guess(&mut self) {
+        let unlinked = self.agents.iter().find(|a| {
+            let l = self.certain_links_of_agent(a);
+            l.prs.is_empty() && l.issues.is_empty()
+        });
+        let Some(a) = unlinked else {
+            return;
+        };
+        let pr = self
+            .prs
+            .iter()
+            .find(|p| p.gone.is_none() && p.repo_full == a.origin.repo_full);
+        if let Some(p) = pr {
+            let id = a.id.clone();
+            let item_id = p.id.clone();
+            self.inferred
+                .insert(id, inference::Inferred { item_id, p: 0.82 });
+        }
     }
 
     pub fn running_count(&self) -> usize {
@@ -4210,7 +4234,7 @@ mod tests {
         let mut app = merge_app(vec![parent, child.clone()], Config::default());
         assert_eq!(app.merge_block_reason(&child), None, "parent PR is open");
 
-        // the parent merges (locally known): its branch no longer has an open PR
+        // the parent merges (locally known): its branch has no open PR left
         let pid = app.prs.iter().find(|p| p.number == 1).unwrap().id.clone();
         app.prs.iter_mut().find(|p| p.id == pid).unwrap().gone = Some("MERGED".into());
         let reason = app.merge_block_reason(&child).unwrap();

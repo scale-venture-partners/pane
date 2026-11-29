@@ -2,7 +2,7 @@
 
 pane's job is to show you what needs your attention across pull requests, issues and the coding
 agents working on them. This note describes how agents fit in. It is a plan plus a record of what
-the first implementation does.
+the implementation does. Model-assisted titles, links and issue search are in [`judge.md`](judge.md).
 
 ## The idea
 
@@ -64,8 +64,9 @@ The link graph decides what moves when you select something:
 | PR | issue | GitHub's closing references; `#N` or `owner/name#N` in the PR's title and description; the issue an agent working on the PR started from |
 | issue | PR | the reverse of the above, and PRs an agent started from the issue opened |
 | agent | issue, PR | the item it was started from; PR links in its output; for a session started elsewhere, the PR whose head branch its directory is on, and PR or issue links in its title and last reply |
+| agent | issue, PR | **inferred**: with `[judge]` on, a model matches a session that has none of the above to an open PR or issue; shown as `inferred 82%`, and see [`judge.md`](judge.md) |
 
-Only open PRs and issues that pane lists are linked. Each column keeps its own selection, so a
+Inferred links appear in Linked and in a focus but never decide an agent's group, a row's badge or the target of an action. Only open PRs and issues that pane lists are linked. Each column keeps its own selection, so a
 column with nothing linked to the new selection stays where it was and is shown dim.
 
 ## Sessions started outside pane
@@ -132,6 +133,9 @@ returns, because the source's list shows the run.
 | `Tab` `Shift+Tab` | anywhere | next / previous of issues → agents → PRs |
 | `/` | list, agents | filter the focused column; each has its own filter |
 | `<` `>` | anywhere | shrink / grow the focused column |
+| `e` | agent | rename it (a typed name beats a generated title) |
+| `v` | anywhere | cycle the issues view: attention, team, state, priority, recent |
+| `-` `=` | issues, PRs | fold the selected group / open every group |
 | `z` | anywhere | focus: show only the selection and what is linked to it; again (or `Esc`) to widen |
 | `g` | anywhere | go to: search issues, agents and PRs; empty shows the selection's links |
 | `p` | anywhere | next agent that needs input |

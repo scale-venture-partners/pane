@@ -17,7 +17,7 @@ mkdir -p "$OUT"
 shot() {
   name="$1"; shift
   tmux kill-session -t pane-shots 2>/dev/null || true
-  tmux new-session -d -s pane-shots -x 150 -y 40 "env COLORTERM=truecolor $BIN --demo"
+  tmux new-session -d -s pane-shots -x 220 -y 46 "env COLORTERM=truecolor $BIN --demo"
   sleep 1
   for key in "$@"; do
     tmux send-keys -t pane-shots "$key"
@@ -27,13 +27,14 @@ shot() {
   tmux capture-pane -t pane-shots -e -p > "$TMP/$name.ansi"
   python3 scripts/ansi2html.py pane < "$TMP/$name.ansi" > "$TMP/$name.html"
   "$CHROME" --headless --disable-gpu --hide-scrollbars --force-device-scale-factor=2 \
-    --window-size=1360,780 --screenshot="$PWD/$OUT/$name.png" "file://$TMP/$name.html" >/dev/null 2>&1
+    --window-size=1990,880 --screenshot="$PWD/$OUT/$name.png" "file://$TMP/$name.html" >/dev/null 2>&1
   echo "wrote $OUT/$name.png"
 }
 
-shot overview Enter
-shot description Enter PageDown PageDown
-shot diff Enter d "]" "]"
-shot coderabbit Enter t
-shot repair j j j j j j Enter
-shot issues Tab Enter
+shot overview
+shot focus 2 z
+shot issues 1 v v
+shot agent 2 j j j
+shot description 3 space space
+shot diff 3 d "]" "]"
+shot coderabbit 3 t
