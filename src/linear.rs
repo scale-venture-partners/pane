@@ -3,6 +3,7 @@
 
 use crate::config::LinearCfg;
 use crate::gh::{self, Comment, Detail, Item, Kind, Label, Source};
+use crate::triage::Triage;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -17,6 +18,7 @@ const CLOSED_TYPES: [&str; 2] = ["completed", "canceled"];
 
 const ISSUE_FIELDS: &str = r#"
   id identifier number title url updatedAt
+  priority
   state{name type color}
   team{key}
   assignee{name displayName}
@@ -169,6 +171,24 @@ pub fn parse_issue(n: &Value, cfg: &LinearCfg, mine: bool) -> Option<Item> {
         source: Source::Linear,
         ident,
         mine,
+        triage: Triage {
+            state: n
+                .pointer("/state/name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .into(),
+            stage: n
+                .pointer("/state/type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .into(),
+            priority: n
+                .get("priority")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(4) as u8,
+            assignee: person(n, "assignee").unwrap_or_default(),
+        },
     })
 }
 

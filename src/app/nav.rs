@@ -4,9 +4,11 @@
 use super::{App, Mode, Pane, Tab};
 use crate::agents::{Agent, State};
 use crate::gh::{Item, Kind};
+use crate::triage::{attention, band, is_stale, priority_group, stage_group, Ctx, Query, View};
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
+use std::collections::HashSet;
 
 /// Focus order, left to right.
 pub const ORDER: [Pane; 4] = [Pane::Issues, Pane::Agents, Pane::Prs, Pane::Detail];
@@ -85,15 +87,67 @@ impl App {
         &self.filters[tab_idx(tab)]
     }
 
-    pub fn matches(&self, tab: Tab, i: &Item) -> bool {
-        if self.mine {
-            let mine = match i.source {
-                crate::gh::Source::Linear => i.mine,
-                crate::gh::Source::Github => self.viewer.as_deref() == Some(i.author.as_str()),
-            };
-            if !mine {
-                return false;
+    /// Whether the viewer owns the item: assigned to them in Linear, opened by them on GitHub.
+    pub fn is_mine(&self, i: &Item) -> bool {
+        match i.source {
+            crate::gh::Source::Linear => i.mine,
+            crate::gh::Source::Github => self.viewer.as_deref() == Some(i.author.as_str()),
+        }
+    }
+
+    fn ctx_of(&self, i: &Item, now: chrono::DateTime<chrono::Utc>) -> Ctx {
+        Ctx {
+            now,
+            mine: self.is_mine(i),
+            linked: self.linked_ids.contains(&i.id),
+            waiting: self.waiting_ids.contains(&i.id),
+        }
+    }
+
+    /// Recomputes which items have a link or an agent waiting on them; call after the lists or
+    /// the agents change.
+    pub fn recompute_linked(&mut self) {
+        let mut linked = HashSet::new();
+        let mut waiting = HashSet::new();
+        for a in self.agents.iter().filter(|a| !a.archived) {
+            let l = self.links_of_agent(a);
+            for id in l.issues.iter().chain(&l.prs) {
+                linked.insert(id.clone());
+                if a.state == crate::agents::State::NeedsInput {
+                    waiting.insert(id.clone());
+                }
             }
+        }
+        for pr in self.prs.iter().filter(|p| p.gone.is_none()) {
+            for i in self.issues_of_pr(pr) {
+                linked.insert(i.id.clone());
+                linked.insert(pr.id.clone());
+            }
+        }
+        self.linked_ids = linked;
+        self.waiting_ids = waiting;
+    }
+
+    /// Terms of the column's filter that were not understood.
+    pub fn filter_problems(&self, tab: Tab) -> Vec<String> {
+        Query::parse(self.filter_of(tab)).1
+    }
+
+    #[cfg(test)]
+    pub fn matches(&self, tab: Tab, i: &Item) -> bool {
+        let (q, _) = Query::parse(self.filter_of(tab));
+        self.matches_with(tab, i, &q, chrono::Utc::now())
+    }
+
+    fn matches_with(
+        &self,
+        tab: Tab,
+        i: &Item,
+        q: &Query,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        if self.mine && !self.is_mine(i) {
+            return false;
         }
         if let Some(f) = &self.focus {
             let ids = match tab {
@@ -104,34 +158,112 @@ impl App {
                 return false;
             }
         }
-        let filter = self.filter_of(tab);
-        if filter.is_empty() {
-            return true;
+        let c = self.ctx_of(i, now);
+        if self.hides_stale(tab) && is_stale(i, &c) {
+            return false;
         }
-        let labels: Vec<&str> = i.labels.iter().map(|l| l.name.as_str()).collect();
-        let hay = format!(
-            "{} {} {} #{} {}",
-            i.title,
-            i.repo_full,
-            i.author,
-            i.number,
-            labels.join(" ")
-        )
-        .to_lowercase();
-        filter
-            .to_lowercase()
-            .split_whitespace()
-            .all(|w| hay.contains(w))
+        q.matches(i, &c, self.viewer.as_deref())
+    }
+
+    /// The attention view leaves out stale issues until a search or the focus asks for more.
+    fn hides_stale(&self, tab: Tab) -> bool {
+        tab == Tab::Issues
+            && self.issue_view == View::Attention
+            && self.focus.is_none()
+            && self.filter_of(tab).trim().is_empty()
+    }
+
+    /// How many issues the attention view is leaving out.
+    pub fn stale_hidden(&self) -> usize {
+        if !self.hides_stale(Tab::Issues) {
+            return 0;
+        }
+        let now = chrono::Utc::now();
+        self.issues
+            .iter()
+            .filter(|i| i.gone.is_none() && (!self.mine || self.is_mine(i)))
+            .filter(|i| is_stale(i, &self.ctx_of(i, now)))
+            .count()
+    }
+
+    /// The header a row sits under, as a key that changes between groups and a label.
+    pub fn group_info(&self, tab: Tab, i: &Item) -> (String, String) {
+        let team = || {
+            let label = if i.source == crate::gh::Source::Linear {
+                format!("{} · Linear", i.repo)
+            } else {
+                i.repo.clone()
+            };
+            (i.group(), label)
+        };
+        if tab == Tab::Prs {
+            return team();
+        }
+        let named = |(rank, label): (u8, &str)| (format!("{rank}:{label}"), label.to_string());
+        match self.issue_view {
+            View::Team => team(),
+            View::Attention => named(band(attention(i, &self.ctx_of(i, chrono::Utc::now())))),
+            View::State => named(stage_group(i)),
+            View::Priority => named(priority_group(i)),
+            View::Recent => ("all".into(), "All issues".into()),
+        }
+    }
+
+    /// Row order for a column: groups in the view's order, most pressing first within each.
+    fn ordered(&self, tab: Tab) -> Vec<usize> {
+        let items = self.items_of(tab);
+        if tab == Tab::Prs || self.issue_view == View::Team {
+            return super::group_order(items);
+        }
+        let now = chrono::Utc::now();
+        let mut keyed: Vec<(usize, u8, i32)> = items
+            .iter()
+            .enumerate()
+            .map(|(n, i)| {
+                let score = attention(i, &self.ctx_of(i, now));
+                let rank = match self.issue_view {
+                    View::Attention => band(score).0,
+                    View::State => stage_group(i).0,
+                    View::Priority => priority_group(i).0,
+                    _ => 0,
+                };
+                (n, rank, score)
+            })
+            .collect();
+        let recent = self.issue_view == View::Recent;
+        keyed.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| {
+                    if recent {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        b.2.cmp(&a.2)
+                    }
+                })
+                .then_with(|| items[b.0].updated_at.cmp(&items[a.0].updated_at))
+        });
+        keyed.into_iter().map(|k| k.0).collect()
+    }
+
+    /// Moves the issues column to the next view.
+    pub fn cycle_view(&mut self) {
+        self.issue_view = self.issue_view.next();
+        self.ensure_selection();
+        self.save_layout();
+        self.set_status(format!("issues: {}", self.issue_view.name()), false);
     }
 
     /// Visible items of a column in display order, with stacked PRs nested under their base PR.
     /// A PR whose base PR is hidden by a filter is shown at the top level.
     pub fn visible_rows_of(&self, tab: Tab) -> Vec<(&Item, String)> {
         let items = self.items_of(tab);
-        let shown: Vec<&Item> = super::group_order(items)
+        let (q, _) = Query::parse(self.filter_of(tab));
+        let now = chrono::Utc::now();
+        let shown: Vec<&Item> = self
+            .ordered(tab)
             .into_iter()
             .map(|i| &items[i])
-            .filter(|i| self.matches(tab, i))
+            .filter(|i| self.matches_with(tab, i, &q, now))
             .collect();
         crate::stack::arrange(&shown)
             .into_iter()

@@ -135,6 +135,7 @@ mod tests {
             source: crate::gh::Source::Github,
             ident: String::new(),
             mine: false,
+            triage: Default::default(),
         }
     }
 

@@ -170,6 +170,11 @@ pub struct App {
     import_error: Option<String>,
     linear_error: Option<String>,
     judging: Option<judging::Judging>,
+    /// How the issues column groups and orders its rows.
+    pub issue_view: crate::triage::View,
+    /// Items that have a link, or an agent waiting on them; see `recompute_linked`.
+    linked_ids: HashSet<String>,
+    waiting_ids: HashSet<String>,
     /// Names the user typed for agents, by agent id.
     renames: std::collections::BTreeMap<String, String>,
     /// Column widths in percent: issues, agents, PRs, details.
@@ -273,6 +278,9 @@ impl App {
             import_error: None,
             linear_error: None,
             judging: None,
+            issue_view: crate::triage::View::default(),
+            linked_ids: HashSet::new(),
+            waiting_ids: HashSet::new(),
             renames: std::collections::BTreeMap::new(),
             weights: [20, 22, 24, 34],
             detail_area: Rect::default(),
@@ -516,6 +524,9 @@ impl App {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
             return;
         };
+        if let Some(view) = v["view"].as_str().and_then(crate::triage::View::from_name) {
+            self.issue_view = view;
+        }
         let Some(w) = v["weights"].as_array() else {
             return;
         };
@@ -529,7 +540,7 @@ impl App {
         if !self.persist_agents {
             return;
         }
-        let v = serde_json::json!({ "weights": self.weights });
+        let v = serde_json::json!({ "weights": self.weights, "view": self.issue_view.name() });
         let file = Self::layout_file();
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -559,6 +570,16 @@ impl App {
     /// Returns whether the screen needs redrawing.
     pub fn update(&mut self, msg: Msg) -> bool {
         let tick = matches!(msg, Msg::Tick);
+        let relinks = !matches!(
+            msg,
+            Msg::Term(_)
+                | Msg::Tick
+                | Msg::Loading
+                | Msg::Progress(..)
+                | Msg::Viewer(_)
+                | Msg::Detail(..)
+                | Msg::Diff(..)
+        );
         match msg {
             Msg::Term(Event::Key(k)) if k.kind == KeyEventKind::Press => self.on_key(k),
             Msg::Term(Event::Mouse(m)) => self.on_mouse(m),
@@ -656,6 +677,9 @@ impl App {
             Msg::Sessions(list, errors) => self.on_sessions(list, errors),
             Msg::Linear(r) => self.on_linear(r),
             Msg::Judged(d) => self.on_judged(d),
+        }
+        if relinks {
+            self.recompute_linked();
         }
         !tick || self.tick_needs_redraw()
     }
@@ -1250,6 +1274,7 @@ impl App {
             KeyCode::Char('x') if self.pane == Pane::Agents => self.end_agent(),
             KeyCode::Char('x') => self.confirm(Op::Close),
             KeyCode::Char('e') if self.pane == Pane::Agents => self.start_rename(),
+            KeyCode::Char('v') => self.cycle_view(),
             KeyCode::Char('g') => self.open_goto(),
             KeyCode::Char('z') => self.toggle_focus(),
             KeyCode::Char('p') => self.jump_pending(),
@@ -1458,6 +1483,7 @@ mod tests {
             source: crate::gh::Source::Github,
             ident: String::new(),
             mine: false,
+            triage: Default::default(),
         }
     }
 
@@ -3502,6 +3528,15 @@ mod tests {
         press(&mut app, KeyCode::Char('n'));
         press(&mut app, KeyCode::Char('c'));
         assert!(matches!(app.mode, Mode::Comment));
+        app.mode = Mode::Normal;
+        let before = app.issue_view;
+        press(&mut app, KeyCode::Char('v'));
+        assert_ne!(app.issue_view, before, "v changes the issues view");
+        press(&mut app, KeyCode::Char('e'));
+        assert!(
+            matches!(app.mode, Mode::Normal),
+            "e renames agents only; elsewhere it does nothing"
+        );
     }
 
     #[tokio::test]
@@ -4345,5 +4380,87 @@ mod tests {
         app.judging = None;
         app.apply_titles();
         assert_eq!(app.agents[0].headline(), original);
+    }
+
+    fn triaged(id: &str, stage: &str, priority: u8, days: i64) -> Item {
+        let mut i = linear_item(id, "", &[]);
+        i.id = id.into();
+        i.mine = false;
+        i.triage = crate::triage::Triage {
+            state: stage.into(),
+            stage: stage.into(),
+            priority,
+            assignee: String::new(),
+        };
+        i.updated_at = chrono::Utc::now() - chrono::Duration::days(days);
+        i
+    }
+
+    fn issue_ids(app: &App) -> Vec<String> {
+        app.visible_of(Tab::Issues)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_attention_view_orders_by_need_and_hides_stale_issues_until_searched() {
+        let mut app = loaded_app();
+        app.issues = vec![
+            triaged("old", "backlog", 0, 90),
+            triaged("backlog", "backlog", 0, 3),
+            triaged("urgent", "started", 1, 0),
+        ];
+        assert_eq!(issue_ids(&app), ["urgent", "backlog"]);
+        assert_eq!(app.stale_hidden(), 1);
+        app.filters[0] = "is:stale".into();
+        assert_eq!(issue_ids(&app), ["old"], "searching reaches stale issues");
+        app.filters[0] = String::new();
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.issue_view, crate::triage::View::Team);
+        assert_eq!(issue_ids(&app).len(), 3, "other views show everything");
+        assert_eq!(app.stale_hidden(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_state_and_priority_views_group_in_workflow_order() {
+        let mut app = loaded_app();
+        app.issues = vec![
+            triaged("b", "backlog", 4, 1),
+            triaged("s", "started", 2, 1),
+            triaged("t", "unstarted", 1, 1),
+        ];
+        app.issue_view = crate::triage::View::State;
+        assert_eq!(issue_ids(&app), ["s", "t", "b"]);
+        let labels: Vec<String> = issue_ids(&app)
+            .iter()
+            .map(|id| app.group_info(Tab::Issues, app.item_by_id(id).unwrap()).1)
+            .collect();
+        assert_eq!(labels, ["In progress", "Todo", "Backlog"]);
+        app.issue_view = crate::triage::View::Priority;
+        assert_eq!(issue_ids(&app), ["t", "s", "b"]);
+    }
+
+    #[tokio::test]
+    async fn search_terms_narrow_the_issues_and_bad_terms_are_named() {
+        let mut app = loaded_app();
+        app.issues = vec![triaged("a", "started", 1, 1), triaged("b", "started", 3, 1)];
+        app.filters[0] = "priority:urgent".into();
+        assert_eq!(issue_ids(&app), ["a"]);
+        app.filters[0] = "priority:huge".into();
+        assert_eq!(app.filter_problems(Tab::Issues), ["priority:huge"]);
+    }
+
+    #[tokio::test]
+    async fn an_issue_with_an_agent_waiting_on_it_is_linked_and_never_stale() {
+        let mut app = loaded_app();
+        app.issues = vec![triaged("old", "backlog", 0, 90)];
+        let mut a = agent_on("w", "old", State::NeedsInput, 1);
+        a.origin.is_pr = false;
+        app.agents.push(a);
+        app.recompute_linked();
+        assert_eq!(issue_ids(&app), ["old"]);
+        app.filters[0] = "is:linked".into();
+        assert_eq!(issue_ids(&app), ["old"]);
     }
 }

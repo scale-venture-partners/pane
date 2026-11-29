@@ -702,6 +702,24 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
+/// The column title: its count, and for issues the view and how many stale ones it leaves out.
+fn items_title(app: &App, tab: Tab, name: &str, open: usize) -> String {
+    let mut t = if app.focus.is_some() {
+        format!(" {name} {}/{open}", app.visible_of(tab).len())
+    } else {
+        format!(" {name} {open}")
+    };
+    if tab == Tab::Issues {
+        t.push_str(&format!(" · {}", app.issue_view.name()));
+        let hidden = app.stale_hidden();
+        if hidden > 0 {
+            t.push_str(&format!(" · {hidden} stale hidden"));
+        }
+    }
+    t.push(' ');
+    t
+}
+
 fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
     let (pane, name, idx) = match tab {
         Tab::Issues => (Pane::Issues, "Issues", 0),
@@ -716,11 +734,7 @@ fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
         .border_type(BorderType::Rounded)
         .border_style(column_border(app, pane))
         .title(Line::styled(
-            if app.focus.is_some() {
-                format!(" {name} {}/{open} ", app.visible_of(tab).len())
-            } else {
-                format!(" {name} {open} ")
-            },
+            items_title(app, tab, name, open),
             Style::new().bold(),
         ));
     let inner = block.inner(area);
@@ -732,34 +746,30 @@ fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
     let mut sel_row = None;
     let mut sel_group_head = false;
     let mut last_repo = String::new();
-    let groups: std::collections::HashMap<String, String> = app
+    let groups: std::collections::HashMap<String, (String, String)> = app
         .items_of(tab)
         .iter()
-        .map(|i| (i.id.clone(), i.group()))
+        .map(|i| (i.id.clone(), app.group_info(tab, i)))
         .collect();
     let tree = app.visible_rows_of(tab);
     let visible: Vec<&Item> = tree.iter().map(|(i, _)| *i).collect();
     let mut group_counts: std::collections::HashMap<&str, usize> = Default::default();
     for i in &visible {
         if i.gone.is_none() {
-            *group_counts.entry(groups[&i.id].as_str()).or_default() += 1;
+            *group_counts.entry(groups[&i.id].0.as_str()).or_default() += 1;
         }
-        group_counts.entry(groups[&i.id].as_str()).or_default();
+        group_counts.entry(groups[&i.id].0.as_str()).or_default();
     }
     let sel = app.sel_of(tab).cloned();
     for (i, prefix) in &tree {
-        if groups[&i.id] != last_repo {
-            last_repo = groups[&i.id].clone();
+        if groups[&i.id].0 != last_repo {
+            last_repo = groups[&i.id].0.clone();
             let head = Line::from(vec![
                 Span::styled(
-                    if i.source == crate::gh::Source::Linear {
-                        format!(" {} · Linear", i.repo)
-                    } else {
-                        format!(" {}", i.repo)
-                    },
+                    format!(" {}", groups[&i.id].1),
                     Style::new().bold().fg(Color::Yellow),
                 ),
-                Span::styled(format!("  {}", group_counts[groups[&i.id].as_str()]), DIM),
+                Span::styled(format!("  {}", group_counts[groups[&i.id].0.as_str()]), DIM),
             ]);
             rows.push(ListItem::new(head));
             ids.push(None);
@@ -1123,6 +1133,21 @@ fn keys(pairs: &[(&str, &str)]) -> Vec<Span<'static>> {
     v
 }
 
+/// A note naming search terms that were not understood, for the filter line.
+fn filter_problems(app: &App) -> String {
+    let tab = match app.subject_pane() {
+        Pane::Issues => Tab::Issues,
+        Pane::Prs => Tab::Prs,
+        _ => return String::new(),
+    };
+    let bad = app.filter_problems(tab);
+    if bad.is_empty() {
+        String::new()
+    } else {
+        format!("   not understood: {}", bad.join(" "))
+    }
+}
+
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let right = if matches!(app.mode, Mode::Normal) {
         refresh_spans(app)
@@ -1135,6 +1160,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::raw(app.active_filter().to_string()),
             Span::styled("█", DIM),
             Span::styled("   enter keep · esc clear", DIM),
+            Span::styled(filter_problems(app), Style::new().fg(Color::Red)),
         ]),
         Mode::Compose(_) => Line::styled(" writing an agent prompt", DIM),
         Mode::Goto(_) => Line::styled(" go to: issues, agents and PRs", DIM),
@@ -1294,9 +1320,9 @@ fn reserve_for_status(width: u16, right: &[Span]) -> usize {
 /// Keeps as many hints as fit in `budget` columns, dropping the least important first.
 /// Importance runs: help, open, move, answer, repair, coderabbit, approve, merge, agent, then the rest.
 fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &'a str)> {
-    const ORDER: [&str; 22] = [
+    const ORDER: [&str; 23] = [
         "?", "enter", "←→", "↑↓", "g", "z", "tab", "r", "t", "a", "m", "n", "w", "x", "c", "p",
-        "e", "/", "d", "]", "<>", "o",
+        "e", "v", "/", "d", "]", "<>", "o",
     ];
     let rank = |k: &str| ORDER.iter().position(|o| *o == k).unwrap_or(ORDER.len());
     let mut by_rank: Vec<usize> = (0..pairs.len()).collect();
@@ -1415,6 +1441,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("n", "new agent on the selected issue or PR"),
         ("s", "message the agent here (never starts one)"),
         ("e", "rename the selected agent"),
+        ("v", "issues view: attention, team, state, priority, recent"),
         ("p", "next agent that needs input"),
         ("x", "close PR / issue (confirm); stop or dismiss agent"),
         ("i", "only my items"),
@@ -1514,6 +1541,7 @@ mod tests {
             source: crate::gh::Source::Github,
             ident: String::new(),
             mine: false,
+            triage: Default::default(),
         }
     }
 
@@ -2141,6 +2169,7 @@ mod tests {
         l.ident = "SCA-2101".into();
         l.mine = true;
         app.issues = vec![l];
+        app.issue_view = crate::triage::View::Team;
         app.set_pane(Pane::Issues);
         let out = render(&mut app, 100, 14);
         assert!(out.contains("SCA · Linear"), "{out}");

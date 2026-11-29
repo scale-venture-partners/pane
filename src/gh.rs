@@ -176,6 +176,8 @@ pub struct Item {
     pub ident: String,
     /// Assigned to the viewer, for sources that say so (Linear).
     pub mine: bool,
+    /// State, stage, priority and assignee; empty for GitHub issues.
+    pub triage: crate::triage::Triage,
 }
 
 /// Where an issue or PR comes from.
@@ -644,6 +646,7 @@ impl Node {
             source: Source::Github,
             ident: String::new(),
             mine: false,
+            triage: Default::default(),
         }
     }
 }
@@ -1491,5 +1494,37 @@ mod tests {
         assert!(l("SCA-1234567").is_empty(), "too many digits");
         assert!(l("fooSCA-12").is_empty(), "not at a word start");
         assert!(l("SCA-12abc").is_empty(), "not at a word end");
+    }
+}
+
+#[cfg(test)]
+impl Item {
+    pub fn sample_issue() -> Item {
+        Item {
+            id: "i1".into(),
+            kind: Kind::Issue,
+            number: 1,
+            title: "An issue".into(),
+            url: "https://github.com/o/r/issues/1".into(),
+            repo: "r".into(),
+            repo_full: "o/r".into(),
+            author: "a".into(),
+            updated_at: chrono::Utc::now(),
+            draft: false,
+            review: None,
+            ci: Ci::None,
+            gone: None,
+            labels: vec![],
+            head: String::new(),
+            base: String::new(),
+            comments: 0,
+            default_branch: String::new(),
+            rabbit: None,
+            closes: vec![],
+            source: Source::Github,
+            ident: String::new(),
+            mine: false,
+            triage: Default::default(),
+        }
     }
 }

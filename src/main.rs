@@ -17,6 +17,7 @@ mod runner;
 mod sessions;
 mod stack;
 mod textarea;
+mod triage;
 mod ui;
 
 use anyhow::Result;

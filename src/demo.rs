@@ -64,6 +64,7 @@ fn item(kind: Kind, s: Spec) -> Item {
         source: crate::gh::Source::Github,
         ident: String::new(),
         mine: false,
+        triage: Default::default(),
         head: if kind == Kind::Pr && s.number == 482 {
             "mira/upload-rate-limit".to_string()
         } else if kind == Kind::Pr {
@@ -528,6 +529,7 @@ pub fn snapshot() -> Snapshot {
                 source: crate::gh::Source::Linear,
                 ident: ident.into(),
                 mine: true,
+                triage: Default::default(),
             }
         };
     issues.push(linear(
