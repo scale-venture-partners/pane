@@ -5,6 +5,7 @@
 use crate::config::JudgeCfg;
 use crate::http;
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// One option of a pick-one question.
@@ -27,7 +28,7 @@ pub struct Question {
     pub kind: Kind,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Answer {
     Predicate {
         probability: f64,

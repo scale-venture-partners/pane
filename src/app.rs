@@ -1,4 +1,5 @@
 mod dispatch;
+mod judging;
 pub mod nav;
 
 pub use dispatch::Target;
@@ -58,6 +59,8 @@ pub enum Msg {
     Sessions(Vec<Agent>, Vec<String>),
     /// A fresh read of the Linear issues.
     Linear(Result<Vec<Item>, String>),
+    /// A model judgment finished.
+    Judged(crate::judgments::Done),
 }
 
 /// Which of the three columns has the keyboard.
@@ -163,6 +166,7 @@ pub struct App {
     dismissed: HashSet<String>,
     import_error: Option<String>,
     linear_error: Option<String>,
+    judging: Option<judging::Judging>,
     /// Column widths in percent: issues, agents, PRs, details.
     pub weights: [u16; 4],
     pub detail_area: Rect,
@@ -263,6 +267,7 @@ impl App {
             dismissed: HashSet::new(),
             import_error: None,
             linear_error: None,
+            judging: None,
             weights: [20, 22, 24, 34],
             detail_area: Rect::default(),
             body_area: Rect::default(),
@@ -644,6 +649,7 @@ impl App {
             Msg::AgentGone(id) => self.on_agent_gone(id),
             Msg::Sessions(list, errors) => self.on_sessions(list, errors),
             Msg::Linear(r) => self.on_linear(r),
+            Msg::Judged(d) => self.on_judged(d),
         }
         !tick || self.tick_needs_redraw()
     }

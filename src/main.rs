@@ -10,6 +10,7 @@ mod diff;
 mod gh;
 mod http;
 mod judge;
+mod judgments;
 mod linear;
 mod markdown;
 mod runner;
@@ -161,6 +162,7 @@ async fn main() -> Result<()> {
     } else {
         app.load_agents();
         app.load_layout();
+        app.enable_judge()?;
     }
     let mut terminal = ratatui::init();
     let panic_hook = std::panic::take_hook();
