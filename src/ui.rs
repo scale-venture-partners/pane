@@ -1153,6 +1153,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 Span::styled("y/N", DIM),
             ])
         }
+        Mode::Rename(_) => Line::from(vec![
+            Span::styled(" name: ", Color::Cyan),
+            Span::raw(app.input.clone()),
+            Span::styled("█", DIM),
+            Span::styled("   enter save · empty resets · esc cancel", DIM),
+        ]),
         Mode::Comment => Line::from(vec![
             Span::styled(" comment: ", Color::Cyan),
             Span::raw(app.input.clone()),
@@ -1220,7 +1226,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                             Some(false) => p.push(("x", "dismiss")),
                             None => {}
                         }
-                        p.extend([("n", "new"), ("p", "pending"), ("/", "filter")]);
+                        p.extend([
+                            ("n", "new"),
+                            ("e", "rename"),
+                            ("p", "pending"),
+                            ("/", "filter"),
+                        ]);
                     }
                     _ => p.extend([
                         (
@@ -1283,9 +1294,9 @@ fn reserve_for_status(width: u16, right: &[Span]) -> usize {
 /// Keeps as many hints as fit in `budget` columns, dropping the least important first.
 /// Importance runs: help, open, move, answer, repair, coderabbit, approve, merge, agent, then the rest.
 fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &'a str)> {
-    const ORDER: [&str; 21] = [
+    const ORDER: [&str; 22] = [
         "?", "enter", "←→", "↑↓", "g", "z", "tab", "r", "t", "a", "m", "n", "w", "x", "c", "p",
-        "/", "d", "]", "<>", "o",
+        "e", "/", "d", "]", "<>", "o",
     ];
     let rank = |k: &str| ORDER.iter().position(|o| *o == k).unwrap_or(ORDER.len());
     let mut by_rank: Vec<usize> = (0..pairs.len()).collect();
@@ -1403,6 +1414,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("drag", "a column border to resize"),
         ("n", "new agent on the selected issue or PR"),
         ("s", "message the agent here (never starts one)"),
+        ("e", "rename the selected agent"),
         ("p", "next agent that needs input"),
         ("x", "close PR / issue (confirm); stop or dismiss agent"),
         ("i", "only my items"),

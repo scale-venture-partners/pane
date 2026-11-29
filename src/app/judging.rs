@@ -127,7 +127,24 @@ impl App {
     }
 
     /// Folds new judgments into what the lists show.
-    fn apply_judgments(&mut self) {}
+    fn apply_judgments(&mut self) {
+        self.apply_titles();
+    }
+}
+
+#[cfg(test)]
+pub mod tests_support {
+    use super::*;
+
+    /// A `Judging` that never calls out; for tests that only read its store.
+    pub fn judging() -> Judging {
+        std::env::set_var("PANE_TEST_KEY", "x");
+        let cfg = JudgeCfg {
+            api_key_env: "PANE_TEST_KEY".into(),
+            ..JudgeCfg::default()
+        };
+        Judging::new(Provider::from_config(&cfg).unwrap(), Store::default(), &cfg)
+    }
 }
 
 #[cfg(test)]

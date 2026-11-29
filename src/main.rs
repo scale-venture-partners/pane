@@ -163,6 +163,8 @@ async fn main() -> Result<()> {
         app.load_agents();
         app.load_layout();
         app.enable_judge()?;
+        app.load_renames()?;
+        app.refresh_titles();
     }
     let mut terminal = ratatui::init();
     let panic_hook = std::panic::take_hook();

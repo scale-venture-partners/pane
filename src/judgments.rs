@@ -107,7 +107,7 @@ impl Store {
         );
     }
 
-    /// Drops entries whose key no longer passes `keep`.
+    /// Drops entries whose key does not pass `keep`.
     pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
         self.entries.retain(|k, _| keep(k));
     }

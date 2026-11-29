@@ -590,6 +590,7 @@ impl App {
             Some(_) => {}
             None => self.import_error = None,
         }
+        self.refresh_titles();
     }
 
     /// Loads the saved agents and re-attaches to runs that were still going when pane last quit.

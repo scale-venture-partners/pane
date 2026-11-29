@@ -1,6 +1,7 @@
 mod dispatch;
 mod judging;
 pub mod nav;
+mod titles;
 
 pub use dispatch::Target;
 pub use nav::{Links, ListPane};
@@ -89,6 +90,8 @@ pub enum Mode {
     StopAgent(String),
     /// The go-to search across issues, agents and PRs.
     Goto(Box<nav::Goto>),
+    /// Typing a new name for the agent with this id.
+    Rename(String),
     Help,
 }
 
@@ -167,6 +170,8 @@ pub struct App {
     import_error: Option<String>,
     linear_error: Option<String>,
     judging: Option<judging::Judging>,
+    /// Names the user typed for agents, by agent id.
+    renames: std::collections::BTreeMap<String, String>,
     /// Column widths in percent: issues, agents, PRs, details.
     pub weights: [u16; 4],
     pub detail_area: Rect,
@@ -268,6 +273,7 @@ impl App {
             import_error: None,
             linear_error: None,
             judging: None,
+            renames: std::collections::BTreeMap::new(),
             weights: [20, 22, 24, 34],
             detail_area: Rect::default(),
             body_area: Rect::default(),
@@ -941,6 +947,7 @@ impl App {
             Mode::Compose(_) => self.on_key_compose(k),
             Mode::StopAgent(_) => self.on_key_stop(k),
             Mode::Goto(_) => self.on_key_goto(k),
+            Mode::Rename(_) => self.on_key_rename(k),
             Mode::Help => self.mode = Mode::Normal,
         }
     }
@@ -992,6 +999,25 @@ impl App {
                     self.run(Op::Comment(body));
                 }
             }
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(c) => self.input.push(c),
+            _ => {}
+        }
+    }
+
+    fn on_key_rename(&mut self, k: KeyEvent) {
+        let Mode::Rename(id) = &self.mode else {
+            return;
+        };
+        let id = id.clone();
+        match k.code {
+            KeyCode::Esc => {
+                self.input.clear();
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Enter => self.finish_rename(id),
             KeyCode::Backspace => {
                 self.input.pop();
             }
@@ -1223,6 +1249,7 @@ impl App {
             }
             KeyCode::Char('x') if self.pane == Pane::Agents => self.end_agent(),
             KeyCode::Char('x') => self.confirm(Op::Close),
+            KeyCode::Char('e') if self.pane == Pane::Agents => self.start_rename(),
             KeyCode::Char('g') => self.open_goto(),
             KeyCode::Char('z') => self.toggle_focus(),
             KeyCode::Char('p') => self.jump_pending(),
@@ -1267,7 +1294,7 @@ impl App {
                 self.active_filter_mut().push_str(&t);
                 self.ensure_selection();
             }
-            Mode::Comment => self.input.push_str(&text.replace('\r', "")),
+            Mode::Comment | Mode::Rename(_) => self.input.push_str(&text.replace('\r', "")),
             _ => {}
         }
     }
@@ -4272,5 +4299,51 @@ mod tests {
             Ok("done".into()),
         ));
         assert!(app.selected_item().unwrap().draft);
+    }
+
+    #[tokio::test]
+    async fn e_renames_the_selected_agent_and_an_empty_name_resets_it() {
+        let mut app = app_with_agents();
+        app.set_pane(Pane::Agents);
+        let id = app.selected_agent().unwrap().id.clone();
+        let original = app.selected_agent().unwrap().headline();
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(app.mode, Mode::Rename(_)));
+        for c in "Fix login".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_agent().unwrap().headline(), "Fix login");
+        assert_eq!(app.renames.get(&id).map(String::as_str), Some("Fix login"));
+        press(&mut app, KeyCode::Char('e'));
+        while !app.input.is_empty() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_agent().unwrap().headline(), original);
+    }
+
+    #[tokio::test]
+    async fn a_typed_name_beats_a_generated_one_which_beats_the_original() {
+        use crate::judgments::Outcome;
+        let mut app = app_with_agents();
+        let id = app.agents[0].id.clone();
+        let original = app.agents[0].headline();
+        let mut j = crate::app::judging::tests_support::judging();
+        j.store.put(
+            &crate::app::titles::title_key(&id),
+            "h",
+            Outcome::Text("\"Generated title.\"".into()),
+        );
+        app.judging = Some(j);
+        app.apply_titles();
+        assert_eq!(app.agents[0].headline(), "Generated title");
+        app.renames.insert(id, "Mine".into());
+        app.apply_titles();
+        assert_eq!(app.agents[0].headline(), "Mine");
+        app.renames.clear();
+        app.judging = None;
+        app.apply_titles();
+        assert_eq!(app.agents[0].headline(), original);
     }
 }

@@ -107,6 +107,9 @@ pub struct Agent {
     /// Pull requests and issues the agent's own text refers to, as `owner/name#N`.
     #[serde(default)]
     pub refs: Vec<String>,
+    /// A name the user typed, or one a model wrote; shown in place of the headline.
+    #[serde(skip)]
+    pub title: Option<String>,
 }
 
 /// Where an agent sits in the inbox, most urgent first.
@@ -180,6 +183,7 @@ impl Agent {
             session: None,
             transient: false,
             refs: vec![],
+            title: None,
         }
     }
 
@@ -200,6 +204,9 @@ impl Agent {
 
     /// One line for a list row: what the agent said, or what went wrong, or what it was asked.
     pub fn headline(&self) -> String {
+        if let Some(t) = &self.title {
+            return t.clone();
+        }
         let first_line = || {
             self.summary
                 .as_deref()
