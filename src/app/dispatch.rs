@@ -206,7 +206,7 @@ impl App {
     pub fn attention_count(&self) -> usize {
         self.agents
             .iter()
-            .filter(|a| !a.archived && matches!(a.state, State::NeedsInput | State::Failed))
+            .filter(|a| !a.archived && a.needs_attention())
             .count()
     }
 
@@ -252,8 +252,8 @@ impl App {
         let waiting: Vec<String> = self
             .agent_groups()
             .into_iter()
-            .filter(|(g, _)| *g == Group::NeedsInput)
             .flat_map(|(_, v)| v)
+            .filter(|i| self.agents[*i].needs_attention())
             .map(|i| self.agents[i].id.clone())
             .collect();
         if waiting.is_empty() {
@@ -590,6 +590,7 @@ impl App {
             Some(_) => {}
             None => self.import_error = None,
         }
+        self.apply_marks();
         self.refresh_titles();
     }
 

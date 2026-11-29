@@ -2,6 +2,7 @@ mod dispatch;
 mod facets;
 mod inference;
 mod judging;
+mod marking;
 pub mod nav;
 mod titles;
 
@@ -172,6 +173,10 @@ pub struct App {
     import_error: Option<String>,
     linear_error: Option<String>,
     judging: Option<judging::Judging>,
+    /// Pins and done marks, by agent id.
+    marks: crate::marks::Marks,
+    /// Pinned ids, shared with the background session import.
+    pub pinned_shared: Arc<std::sync::Mutex<HashSet<String>>>,
     /// Sessions a model matched to a PR or issue, by agent id.
     inferred: HashMap<String, inference::Inferred>,
     /// Model-judged kind of each issue, by item id.
@@ -286,6 +291,8 @@ impl App {
             import_error: None,
             linear_error: None,
             judging: None,
+            marks: crate::marks::Marks::default(),
+            pinned_shared: Arc::new(std::sync::Mutex::new(HashSet::new())),
             inferred: HashMap::new(),
             facets: HashMap::new(),
             issue_view: crate::triage::View::default(),
@@ -340,6 +347,15 @@ impl App {
         self.loading = false;
         self.recompute_linked();
         self.demo_guess();
+        if let Some(id) = self
+            .agents
+            .iter()
+            .find(|a| a.state == crate::agents::State::Done)
+            .map(|a| a.id.clone())
+        {
+            self.marks.toggle_pin(&id);
+            self.apply_marks();
+        }
         self.ensure_selection();
     }
 
@@ -1272,6 +1288,7 @@ impl App {
                 }
             }
             KeyCode::Char('f') => self.open_failing_check(),
+            KeyCode::Char('d') if self.pane == Pane::Agents => self.toggle_done(),
             KeyCode::Char('d') if is_pr && self.detail_open => self.detail_scroll = self.diff_row,
             KeyCode::Char(']') if is_pr && self.detail_open => {
                 if let Some(r) = self.file_rows.iter().find(|r| **r > self.detail_scroll) {
@@ -1311,6 +1328,7 @@ impl App {
             KeyCode::Char('x') if self.pane == Pane::Agents => self.end_agent(),
             KeyCode::Char('x') => self.confirm(Op::Close),
             KeyCode::Char('e') if self.pane == Pane::Agents => self.start_rename(),
+            KeyCode::Char('*') if self.pane == Pane::Agents => self.toggle_pin(),
             KeyCode::Char('v') => self.cycle_view(),
             KeyCode::Char('-') => self.fold_group(),
             KeyCode::Char('=') => self.unfold_all(),
@@ -4597,5 +4615,92 @@ mod tests {
         assert_eq!(rows.len(), 3, "its header can still be drawn");
         press(&mut app, KeyCode::Char('='));
         assert_eq!(issue_ids(&app).len(), 3);
+    }
+
+    fn select_agent_row(app: &mut App, id: &str) {
+        app.set_pane(Pane::Agents);
+        app.agent_sel = Some(id.into());
+        app.on_subject_changed();
+    }
+
+    #[tokio::test]
+    async fn star_pins_an_agent_to_the_top_and_again_unpins_it() {
+        let mut app = app_with_agents();
+        select_agent_row(&mut app, "d3");
+        press(&mut app, KeyCode::Char('*'));
+        let groups = app.agent_groups();
+        assert_eq!(groups[0].0, crate::agents::Group::Pinned);
+        assert_eq!(app.agents[groups[0].1[0]].id, "d3");
+        assert_eq!(
+            app.agent_sel.as_deref(),
+            Some("d3"),
+            "selection follows the row"
+        );
+        press(&mut app, KeyCode::Char('*'));
+        assert_ne!(app.agent_groups()[0].0, crate::agents::Group::Pinned);
+    }
+
+    #[tokio::test]
+    async fn d_marks_an_agent_done_until_it_has_new_activity() {
+        let mut app = app_with_agents();
+        assert_eq!(app.attention_count(), 1);
+        select_agent_row(&mut app, "n1");
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.attention_count(), 0, "no longer waiting on you");
+        let g = app
+            .agent_groups()
+            .into_iter()
+            .find(|(_, v)| v.iter().any(|i| app.agents[*i].id == "n1"))
+            .unwrap()
+            .0;
+        assert_eq!(g, crate::agents::Group::Done);
+        assert_ne!(app.agent_sel.as_deref(), Some("n1"), "selection moves on");
+        app.agents
+            .iter_mut()
+            .find(|a| a.id == "n1")
+            .unwrap()
+            .started_at += 4_000_000_000;
+        app.apply_marks();
+        assert!(app
+            .agents
+            .iter()
+            .find(|a| a.id == "n1")
+            .unwrap()
+            .needs_attention());
+        select_agent_row(&mut app, "n1");
+    }
+
+    #[tokio::test]
+    async fn d_again_clears_the_mark_and_a_running_agent_cannot_be_marked() {
+        let mut app = app_with_agents();
+        select_agent_row(&mut app, "n1");
+        press(&mut app, KeyCode::Char('d'));
+        select_agent_row(&mut app, "n1");
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.attention_count(), 1);
+        select_agent_row(&mut app, "r2");
+        press(&mut app, KeyCode::Char('d'));
+        assert!(
+            app.status.as_ref().is_some_and(|s| s.error),
+            "{:?}",
+            app.status.as_ref().map(|s| &s.text)
+        );
+        assert!(
+            !app.agents
+                .iter()
+                .find(|a| a.id == "r2")
+                .unwrap()
+                .marked_done
+        );
+    }
+
+    #[tokio::test]
+    async fn p_still_finds_a_pinned_agent_that_needs_input() {
+        let mut app = app_with_agents();
+        select_agent_row(&mut app, "n1");
+        press(&mut app, KeyCode::Char('*'));
+        select_agent_row(&mut app, "d3");
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
     }
 }

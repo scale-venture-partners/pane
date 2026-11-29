@@ -110,11 +110,19 @@ pub struct Agent {
     /// A name the user typed, or one a model wrote; shown in place of the headline.
     #[serde(skip)]
     pub title: Option<String>,
+    /// The user pinned it to the top; set from the saved marks.
+    #[serde(skip)]
+    pub pinned: bool,
+    /// The user marked it done and it has had no activity since; set from the saved marks.
+    #[serde(skip)]
+    pub marked_done: bool,
 }
 
 /// Where an agent sits in the inbox, most urgent first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
+    /// Sessions the user pinned, whatever their state.
+    Pinned,
     NeedsInput,
     Ready,
     Running,
@@ -124,6 +132,7 @@ pub enum Group {
 impl Group {
     pub fn title(self) -> &'static str {
         match self {
+            Group::Pinned => "Pinned",
             Group::NeedsInput => "Needs input",
             Group::Ready => "Ready for review",
             Group::Running => "Running",
@@ -184,6 +193,8 @@ impl Agent {
             transient: false,
             refs: vec![],
             title: None,
+            pinned: false,
+            marked_done: false,
         }
     }
 
@@ -296,8 +307,19 @@ impl Agent {
         self.origin.item_id == item_id || self.prs.iter().any(|p| p == url)
     }
 
+    /// Waiting on the user: asking a question or failed, and not marked done.
+    pub fn needs_attention(&self) -> bool {
+        !self.marked_done && matches!(self.state, State::NeedsInput | State::Failed)
+    }
+
     /// `has_open_pr`: a PR this agent started from, opened or is working in is still open.
     pub fn group(&self, has_open_pr: bool) -> Group {
+        if self.pinned {
+            return Group::Pinned;
+        }
+        if self.marked_done && self.state != State::Running {
+            return Group::Done;
+        }
         match self.state {
             State::NeedsInput | State::Failed => Group::NeedsInput,
             State::Running => Group::Running,
@@ -465,6 +487,20 @@ mod tests {
         a.state = State::Running;
         assert_eq!(a.group(false), Group::Running);
         assert!(Group::NeedsInput < Group::Ready && Group::Ready < Group::Running);
+        assert!(Group::Pinned < Group::NeedsInput);
+        a.pinned = true;
+        assert_eq!(a.group(false), Group::Pinned, "a pin beats the state");
+        a.pinned = false;
+        a.state = State::NeedsInput;
+        a.marked_done = true;
+        assert_eq!(a.group(true), Group::Done, "a done mark beats the state");
+        assert!(!a.needs_attention());
+        a.state = State::Running;
+        assert_eq!(
+            a.group(false),
+            Group::Running,
+            "a running agent is never done"
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod judge;
 mod judgments;
 mod linear;
 mod markdown;
+mod marks;
 mod runner;
 mod sessions;
 mod stack;
@@ -133,9 +134,11 @@ async fn main() -> Result<()> {
     }
 
     let sessions_refresh = Arc::new(Notify::new());
+    let pinned_shared = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     if !demo && cfg.import_sessions {
         let (import_tx, import_cfg, import_wake) =
             (tx.clone(), cfg.clone(), sessions_refresh.clone());
+        let import_pinned = pinned_shared.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(45));
             loop {
@@ -144,8 +147,9 @@ async fn main() -> Result<()> {
                     _ = import_wake.notified() => tokio::time::sleep(Duration::from_secs(3)).await,
                 }
                 let c = import_cfg.clone();
+                let keep = import_pinned.lock().map(|k| k.clone()).unwrap_or_default();
                 let Ok((list, errors)) =
-                    tokio::task::spawn_blocking(move || sessions::import(&c)).await
+                    tokio::task::spawn_blocking(move || sessions::import(&c, &keep)).await
                 else {
                     continue;
                 };
@@ -158,6 +162,7 @@ async fn main() -> Result<()> {
 
     let mut app = App::new(cfg, tx, refresh);
     app.sessions_refresh = sessions_refresh;
+    app.pinned_shared = pinned_shared;
     if demo {
         app.load_demo();
     } else {
@@ -165,6 +170,7 @@ async fn main() -> Result<()> {
         app.load_layout();
         app.enable_judge()?;
         app.load_renames()?;
+        app.load_marks()?;
         app.refresh_titles();
     }
     let mut terminal = ratatui::init();

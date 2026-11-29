@@ -11,7 +11,7 @@ A keyboard-first terminal dashboard that links your issues, the coding-agent ses
 pane is four columns in the order of the work: **issues → agents → PRs**, then the **details** of whatever is selected. Selecting an item in any column moves the others to what is linked to it, `z` narrows every column to that chain, and `g` searches across all three.
 
 - **Issues** from GitHub and, optionally, Linear, with views (`v`) that put what needs attention first and hide the stale backlog, foldable groups, and search terms such as `state:review team:SCA assignee:me is:linked age:<7d`. See [Model judgments](#model-judgments) for the optional model-assisted parts.
-- **Agents:** the sessions you started in Claude Code, Codex and pi, plus the runs pane starts itself, in one inbox grouped as Needs input, Ready for review, Running and Done. Message one, start runs on several CLIs at once, rename them with `e`.
+- **Agents:** the sessions you started in Claude Code, Codex and pi, plus the runs pane starts itself, in one inbox grouped as Pinned, Needs input, Ready for review, Running and Done. Message one, start runs on several CLIs at once, rename them with `e`.
 - **PRs**, grouped by repo, most recently active first, with the signals below.
 - PR details are laid out as a card: state, review, CI and merge badges, branch chips, a `+/−` size bar, a check progress bar, rendered Markdown descriptions and comments (headings, lists, tasks, code blocks, links), and a diff with a file summary, line-number gutters and tinted added/removed rows.
 - Per PR at a glance: CI state `●`, review state `✓ ✗ ○`, draft `◇`.
@@ -90,6 +90,7 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | `1` `2` `3` | jump to issues, agents, PRs |
 | `z` | **focus**: narrow every column to the selected issue, agent or PR and what is linked to it; `z` or `Esc` shows everything again |
 | `e` | rename the selected agent (needs nothing configured) |
+| `d` `*` | in the agents column: mark the agent done (it moves to Done until it has new activity), pin it to the top (for long-lived sessions); press again to undo |
 | `v` | cycle the issues view: attention, team, state, priority, recent |
 | `-` `=` | fold the selected group shut / open every group in the column |
 | `g` | **go to**: search issues, agents and PRs; with nothing typed, what is linked to the selection |

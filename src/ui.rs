@@ -527,6 +527,7 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
             ids.push(None);
         }
         let color = match group {
+            agents::Group::Pinned => Color::Cyan,
             agents::Group::NeedsInput => Color::Yellow,
             agents::Group::Ready => Color::Green,
             agents::Group::Running => Color::Magenta,
@@ -1351,9 +1352,9 @@ fn reserve_for_status(width: u16, right: &[Span]) -> usize {
 /// Keeps as many hints as fit in `budget` columns, dropping the least important first.
 /// Importance runs: help, open, move, answer, repair, coderabbit, approve, merge, agent, then the rest.
 fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &'a str)> {
-    const ORDER: [&str; 23] = [
+    const ORDER: [&str; 24] = [
         "?", "enter", "←→", "↑↓", "g", "z", "tab", "r", "t", "a", "m", "n", "w", "x", "c", "p",
-        "e", "v", "/", "d", "]", "<>", "o",
+        "e", "v", "*", "/", "d", "]", "<>", "o",
     ];
     let rank = |k: &str| ORDER.iter().position(|o| *o == k).unwrap_or(ORDER.len());
     let mut by_rank: Vec<usize> = (0..pairs.len()).collect();
@@ -1475,6 +1476,11 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("n", "new agent on the selected issue or PR"),
         ("s", "message the agent here (never starts one)"),
         ("e", "rename the selected agent"),
+        (
+            "d",
+            "agent: mark done (moves to Done until it has new activity); again to undo",
+        ),
+        ("*", "agent: pin to the top of the column; again to unpin"),
         ("v", "issues view: attention, team, state, priority, recent"),
         ("-  =", "fold the selected group / open all groups"),
         ("p", "next agent that needs input"),
