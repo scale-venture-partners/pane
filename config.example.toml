@@ -14,8 +14,19 @@ repos = ["octocat/hello-world"]
 
 # With both lists empty, pane shows items that involve you.
 
-# The Claude action (press r on a PR). The prompt can be edited before each run.
+# The agent used when a prompt does not start with @name. Built in: claude, codex, pi.
+# agent = "claude"
+
+# The repair action (press r on a PR). The prompt can be edited before each run.
 claude_prompt = "Rebase this PR on its base branch and fix any failing checks."
+
+# Show sessions started outside pane (Claude Code, Codex, pi), and how many days of finished ones.
+# import_sessions = true
+# Sessions with no activity for this many days are hidden, whatever their state.
+# import_days = 7
+
+# Default prompt when pressing n on an issue.
+# issue_prompt = "Implement this issue on a new branch and open a pull request for it."
 
 # Branches other than the default one that PRs may be merged into even without an open PR
 # for that branch (exact names or `prefix*`).
@@ -24,13 +35,46 @@ claude_prompt = "Rebase this PR on its base branch and fix any failing checks."
 # Prompt for the CodeRabbit action (press t on a PR with open CodeRabbit threads).
 # coderabbit_prompt = "..."
 
-# Extra arguments passed to `claude`. `claude -p` cannot ask for approval, so the default
+# Extra arguments passed to the built-in `claude` backend. `claude -p` cannot ask for approval, so the default
 # uses auto mode, which approves routine actions on its own. Use [] to rely only on your
 # own Claude settings, or "acceptEdits" to allow file edits only.
 claude_args = ["--permission-mode", "auto"]
 
-# Run each job in its own git worktree so your checkout is untouched.
+# Run each agent in its own git worktree so your checkout is untouched.
 claude_worktree = true
 
 # Directories searched for local clones of the repos you act on.
 repo_roots = ["~/code", "~/src"]
+
+# Show runs from another tool: a command that prints a JSON list (see docs/agents.md).
+# [sources.runs]
+# command = ["my-cli", "runs", "--json"]
+# backend = "mine"
+# spawn = ["my-cli", "run", "--repo", "{repo}", "--no-wait", "{prompt}"]   # start runs from pane
+# resume = ["my-cli", "send", "{session}", "{prompt}"]                         # optional: message a run
+
+# Add or override an agent backend. Keep these tables last: a table swallows the keys after it.
+# The command takes the prompt on stdin, or in any argument that contains {prompt}, and works in
+# the current directory.
+# [agents.mine]
+# command = ["my-agent", "--non-interactive", "{prompt}"]
+# resume = ["my-agent", "--session", "{session}", "{prompt}"]   # to message its sessions
+
+# Linear issues next to GitHub's. The key comes from $LINEAR_API_KEY or a command. Keep these
+# tables last, like the ones above.
+# [linear]
+# api_key_cmd = ["op", "read", "op://Private/Linear/credential"]
+# assigned_to_me = true   # the owner of the API key
+# assignees = ["me@example.com"]   # also these people's issues, by email
+# teams = ["SCA"]
+# [linear.team_repos]
+# SCA = "my-org/my-repo"
+
+# Model judgments: session titles, guessed links and a kind for each issue. Off without this
+# table; it sends session text and item titles to the provider (see docs/judge.md). Keep it last.
+# [judge]
+# provider = "openai"
+# api_key_env = "OPENAI_API_KEY"
+# decide_model = "gpt-6-luna"
+# write_model = "gpt-5.4-nano"
+# max_queued = 40

@@ -168,6 +168,176 @@ pub struct Item {
     pub default_branch: String,
     /// Set for PRs CodeRabbit has reviewed.
     pub rabbit: Option<Rabbit>,
+    /// Things this item is linked to, as keys (see `Item::key`): for a PR the issues it closes
+    /// or mentions; for a Linear issue the PRs attached to it.
+    pub closes: Vec<String>,
+    pub source: Source,
+    /// The tracker's own identifier (team key, dash, number); empty for GitHub items, which use `#number`.
+    pub ident: String,
+    /// Assigned to the viewer, for sources that say so (Linear).
+    pub mine: bool,
+    /// State, stage, priority and assignee; empty for GitHub issues.
+    pub triage: crate::triage::Triage,
+}
+
+/// Where an issue or PR comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    #[default]
+    Github,
+    Linear,
+}
+
+/// Issue references in free text, as `owner/name#N`: `#N` means an issue in `repo_full`, and
+/// `owner/name#N` names another repository. Order of first appearance, no repeats.
+pub fn extract_refs(text: &str, repo_full: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = vec![];
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '#' {
+            i += 1;
+            continue;
+        }
+        let digits: String = chars[i + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() || digits.len() > 7 {
+            i += 1;
+            continue;
+        }
+        // An `owner/name` right before the `#` names its repository.
+        let mut j = i;
+        while j > 0 && (chars[j - 1].is_alphanumeric() || "-_./".contains(chars[j - 1])) {
+            j -= 1;
+        }
+        let prefix: String = chars[j..i].iter().collect();
+        let key = match prefix.split_once('/') {
+            Some((o, n)) if !o.is_empty() && !n.is_empty() && !n.contains('/') => {
+                format!("{o}/{n}#{digits}")
+            }
+            _ if prefix.is_empty() => format!("{repo_full}#{digits}"),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if !out.contains(&key) {
+            out.push(key);
+        }
+        i += 1 + digits.len();
+    }
+    out
+}
+
+/// Pull request and issue links (`https://github.com/<owner>/<repo>/pull/<n>` or `/issues/<n>`)
+/// and explicit `owner/name#N` references in `text`, as `owner/name#N`, without repeats.
+pub fn url_refs(text: &str) -> Vec<String> {
+    const HOST: &str = "https://github.com/";
+    let mut out: Vec<String> = vec![];
+    for (at, _) in text.match_indices(HOST) {
+        let rest = &text[at + HOST.len()..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || ")>]\"'`,".contains(c))
+            .unwrap_or(rest.len());
+        let parts: Vec<&str> = rest[..end].split('/').collect();
+        if let [owner, repo, "pull" | "issues", n, ..] = parts.as_slice() {
+            let digits: String = n.chars().take_while(char::is_ascii_digit).collect();
+            if !owner.is_empty() && !repo.is_empty() && !digits.is_empty() {
+                let key = format!("{owner}/{repo}#{digits}");
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+        }
+    }
+    for r in extract_refs(text, "")
+        .into_iter()
+        .filter(|r| r.contains('/'))
+        .chain(linear_idents(text))
+    {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Linear identifiers (team key, dash, number) in a title, a branch name or a description,
+/// in upper case, without repeats. Any letters-dash-digits token counts, so callers match them
+/// against the issues they know.
+pub fn linear_idents(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<String> = vec![];
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_alphabetic() || (i > 0 && chars[i - 1].is_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        let word: String = chars[i..j].iter().collect();
+        let letters = word.chars().take_while(char::is_ascii_alphabetic).count();
+        let tail = &word[letters..];
+        let one_case = word == word.to_ascii_uppercase() || word == word.to_ascii_lowercase();
+        let team_ok = (2..=6).contains(&letters) && one_case;
+        if team_ok && tail.is_empty() && j < chars.len() && chars[j] == '-' {
+            let digits: String = chars[j + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let after = j + 1 + digits.len();
+            let boundary = after >= chars.len() || !chars[after].is_alphanumeric();
+            if !digits.is_empty() && digits.len() <= 6 && boundary {
+                let key = format!("{}-{digits}", word.to_ascii_uppercase());
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            i = after;
+            continue;
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
+impl Item {
+    /// What links refer to: `owner/name#N` for GitHub, the identifier for Linear.
+    pub fn key(&self) -> String {
+        match self.source {
+            Source::Linear => self.ident.clone(),
+            Source::Github => format!("{}#{}", self.repo_full, self.number),
+        }
+    }
+
+    /// A short name for messages: `repo#N`, or the identifier for Linear.
+    pub fn short(&self) -> String {
+        match self.source {
+            Source::Linear => self.ident.clone(),
+            Source::Github => format!("{}#{}", self.repo, self.number),
+        }
+    }
+
+    /// The number column of a row: `#N`, or the identifier for Linear.
+    pub fn ref_label(&self) -> String {
+        match self.source {
+            Source::Linear => self.ident.clone(),
+            Source::Github => format!("#{}", self.number),
+        }
+    }
+
+    /// What rows are grouped under: the repository, or `linear:` and the team.
+    pub fn group(&self) -> String {
+        match self.source {
+            Source::Linear => format!("linear:{}", self.repo),
+            Source::Github => self.repo_full.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -308,6 +478,7 @@ query($q:String!,$after:String){
       __typename
       ... on PullRequest{
         id number title url updatedAt isDraft reviewDecision headRefName baseRefName
+        closingIssuesReferences(first:5){nodes{number repository{nameWithOwner}}}
         labels(first:8){nodes{name color}}
         author{login} repository{name nameWithOwner defaultBranchRef{name}}
         commits(last:1){nodes{commit{statusCheckRollup{state}}}}
@@ -367,6 +538,7 @@ struct Node {
     head_ref_name: Option<String>,
     base_ref_name: Option<String>,
     comments: Option<Count>,
+    closing_issues_references: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -406,6 +578,43 @@ impl Node {
             .and_then(Value::as_str)
             .map(Ci::from_state)
             .unwrap_or(Ci::None);
+        let closes = self
+            .closing_issues_references
+            .as_ref()
+            .and_then(|v| v.pointer("/nodes"))
+            .and_then(Value::as_array)
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .filter_map(|n| {
+                        Some(format!(
+                            "{}#{}",
+                            n.pointer("/repository/nameWithOwner")?.as_str()?,
+                            n.get("number")?.as_u64()?
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut closes: Vec<String> = closes;
+        if kind == Kind::Pr {
+            let texts = [
+                self.title.as_str(),
+                self.head_ref_name.as_deref().unwrap_or(""),
+            ];
+            for r in extract_refs(texts[0], &self.repository.name_with_owner) {
+                if !closes.contains(&r) {
+                    closes.push(r);
+                }
+            }
+            for t in texts {
+                for r in linear_idents(t) {
+                    if !closes.contains(&r) {
+                        closes.push(r);
+                    }
+                }
+            }
+        }
         Item {
             id: self.id,
             kind,
@@ -433,6 +642,11 @@ impl Node {
                 .map(|b| b.name)
                 .unwrap_or_default(),
             rabbit: None,
+            closes,
+            source: Source::Github,
+            ident: String::new(),
+            mine: false,
+            triage: Default::default(),
         }
     }
 }
@@ -867,6 +1081,38 @@ pub async fn run_action(req: &ActionReq) -> Result<String> {
 }
 
 #[cfg(test)]
+impl Item {
+    pub fn sample_issue() -> Item {
+        Item {
+            id: "i1".into(),
+            kind: Kind::Issue,
+            number: 1,
+            title: "An issue".into(),
+            url: "https://github.com/o/r/issues/1".into(),
+            repo: "r".into(),
+            repo_full: "o/r".into(),
+            author: "a".into(),
+            updated_at: chrono::Utc::now(),
+            draft: false,
+            review: None,
+            ci: Ci::None,
+            gone: None,
+            labels: vec![],
+            head: String::new(),
+            base: String::new(),
+            comments: 0,
+            default_branch: String::new(),
+            rabbit: None,
+            closes: vec![],
+            source: Source::Github,
+            ident: String::new(),
+            mine: false,
+            triage: Default::default(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1236,5 +1482,49 @@ mod tests {
                 .comments,
             0
         );
+    }
+
+    #[test]
+    fn references_are_found_in_text_with_their_repository() {
+        let r = |t: &str| extract_refs(t, "o/r");
+        assert_eq!(r("Fix the thing (#12)"), ["o/r#12"]);
+        assert_eq!(
+            r("closes #12, fixes other/repo#7 and #12 again"),
+            ["o/r#12", "other/repo#7"]
+        );
+        assert_eq!(r("see #3 and #4"), ["o/r#3", "o/r#4"]);
+        assert!(r("no refs, C# and #hashtag and a#1").is_empty());
+        assert!(r("# 5 heading").is_empty());
+        assert_eq!(r("(owner/name#99)"), ["owner/name#99"]);
+        assert!(r("#12345678").is_empty(), "too long to be an issue number");
+    }
+
+    #[test]
+    fn urls_and_explicit_references_become_keys() {
+        let t = "Opened https://github.com/o/r/pull/533), see https://github.com/o/r/issues/7 and \
+                 other/repo#4, but not #5 or https://github.com/o/r/tree/main";
+        assert_eq!(url_refs(t), ["o/r#533", "o/r#7", "other/repo#4"]);
+        assert_eq!(
+            url_refs("working on SCA-2101 and https://github.com/o/r/pull/5"),
+            ["o/r#5", "SCA-2101"],
+            "Linear identifiers count too"
+        );
+        assert!(url_refs("nothing here #9").is_empty());
+    }
+
+    #[test]
+    fn linear_identifiers_are_found_in_titles_and_branches() {
+        let l = linear_idents;
+        assert_eq!(l("SCA-2101: MCP housekeeping"), ["SCA-2101"]);
+        assert_eq!(l("sca-2101-mcp-housekeeping"), ["SCA-2101"]);
+        assert_eq!(
+            l("fix (ENG-12, eng-13) and ENG-12 again"),
+            ["ENG-12", "ENG-13"]
+        );
+        assert_eq!(l("feat(unified): SCA-2058 unified deals"), ["SCA-2058"]);
+        assert!(l("no ids, UTF8 and A-1 and TOOLONGTEAM-5 and x-9").is_empty());
+        assert!(l("SCA-1234567").is_empty(), "too many digits");
+        assert!(l("fooSCA-12").is_empty(), "not at a word start");
+        assert!(l("SCA-12abc").is_empty(), "not at a word end");
     }
 }

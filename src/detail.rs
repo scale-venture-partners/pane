@@ -1,10 +1,10 @@
 //! Builds the right-hand detail view for a PR or issue as styled lines.
 
-use crate::app::{ClaudeRun, RunState};
+use crate::agents::{Agent, State};
 use crate::diff;
 use crate::gh::{Ci, Detail, Item, Kind};
 use crate::markdown;
-use crate::ui::{age, badge, chip, ci_span, gone_color, short_duration, DIM, RABBIT};
+use crate::ui::{age, badge, chip, ci_span, gone_color, short_age, short_duration, DIM, RABBIT};
 use chrono::{DateTime, Utc};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
@@ -42,7 +42,7 @@ fn ago(iso: &str) -> String {
 }
 
 /// `── Title  extra ─────────` filling `width`.
-fn section(title: &str, extra: Vec<Span<'static>>, width: usize) -> Line<'static> {
+pub(crate) fn section(title: &str, extra: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let mut spans = vec![
         Span::styled("── ", DIM),
         Span::styled(title.to_string(), Style::new().bold().fg(Color::Cyan)),
@@ -175,61 +175,111 @@ fn stats_line(d: &Detail) -> Line<'static> {
 
 const REPLY_LINES: usize = 14;
 
-/// The PR's Claude run: progress while it runs, Claude's reply and where to find the rest after.
-fn claude_section(run: &ClaudeRun, spinner: &str, width: usize) -> Vec<Line<'static>> {
-    let attention = run.kept_worktree.is_some();
-    let status = match &run.state {
-        RunState::Running => Span::styled(
-            format!(
-                "{spinner} running {}",
-                short_duration(run.started.elapsed().as_secs())
-            ),
-            Color::Magenta,
-        ),
-        RunState::Done(0) if attention => {
-            Span::styled("! done, work left in a worktree", Color::Yellow)
-        }
-        RunState::Done(0) => Span::styled("✓ done", Color::Green),
-        RunState::Done(c) => Span::styled(format!("✗ exited {c}"), Color::Red),
-        RunState::Failed(_) => Span::styled("✗ could not run", Color::Red),
-    };
-    let mut extra = vec![status];
-    if let Some(done) = run.finished {
-        extra.push(Span::styled(
-            format!("  {} ago", short_duration(done.elapsed().as_secs())),
-            DIM,
-        ));
+/// Glyph and color for an agent's state.
+pub fn state_mark(a: &Agent, spinner: &str) -> (String, Color) {
+    match a.state {
+        State::Running => (spinner.to_string(), Color::Magenta),
+        State::NeedsInput => ("?".into(), Color::Yellow),
+        State::Done if a.kept_worktree.is_some() => ("!".into(), Color::Yellow),
+        State::Done => ("✓".into(), Color::Green),
+        State::Failed => ("✗".into(), Color::Red),
     }
-    let mut lines = vec![section("Claude", extra, width)];
+}
+
+fn ago_text(a: &Agent, now: u64) -> String {
+    format!("{} ago", short_age(a.age_secs(now)))
+}
+
+/// One agent: progress while it runs, its reply and where to find the rest after.
+pub fn agent_section(a: &Agent, spinner: &str, now: u64, width: usize) -> Vec<Line<'static>> {
+    let (glyph, color) = state_mark(a, spinner);
+    let status = match a.state {
+        State::Running if a.external => format!("{glyph} active"),
+        State::Running => format!("{glyph} running {}", short_duration(a.age_secs(now))),
+        State::NeedsInput if a.external => format!("{glyph} waiting for you"),
+        State::NeedsInput => format!("{glyph} needs input · press s to answer"),
+        State::Done if a.kept_worktree.is_some() => {
+            format!("{glyph} done, work left in a worktree")
+        }
+        State::Done => format!("{glyph} done"),
+        State::Failed => format!("{glyph} failed"),
+    };
+    let mut extra = vec![Span::styled(status, color)];
+    if a.finished_at.is_some() {
+        extra.push(Span::styled(format!("  {}", ago_text(a, now)), DIM));
+    }
+    let mut lines = vec![section(&format!("Agent · {}", a.backend), extra, width)];
     lines.push(Line::from(vec![
         Span::styled("› ", Color::Magenta),
-        Span::styled(run.prompt.clone(), Style::new().fg(DIM).italic()),
+        Span::styled(a.prompt.clone(), Style::new().fg(DIM).italic()),
     ]));
-    match &run.state {
-        RunState::Running => {}
-        RunState::Failed(e) => lines.push(Line::styled(e.clone(), Color::Red)),
-        RunState::Done(_) => {
-            lines.push(Line::raw(""));
-            match &run.summary {
-                Some(text) => {
-                    let md = markdown::render(text, width);
-                    let cut = md.len() > REPLY_LINES;
-                    lines.extend(md.into_iter().take(REPLY_LINES));
-                    if cut {
-                        lines.push(Line::styled("… rest of the reply is in the log", DIM));
-                    }
+    if a.external {
+        lines.push(Line::styled("started outside pane", DIM));
+    }
+    if a.state == State::Failed {
+        if let Some(e) = &a.error {
+            lines.push(Line::styled(e.clone(), Color::Red));
+        }
+    }
+    if a.external && !a.thread.is_empty() {
+        lines.extend(thread_lines(a, width));
+    } else if !a.is_running() {
+        lines.push(Line::raw(""));
+        match &a.summary {
+            Some(text) => {
+                let md = markdown::render(text, width);
+                let cut = md.len() > REPLY_LINES;
+                lines.extend(md.into_iter().take(REPLY_LINES));
+                if cut {
+                    lines.push(Line::styled("… rest of the reply is in the log", DIM));
                 }
-                None => lines.push(Line::styled("claude printed nothing", DIM)),
             }
+            None => lines.push(Line::styled("the agent printed nothing", DIM)),
+        }
+    }
+    if !a.prs.is_empty() {
+        lines.push(Line::raw(""));
+        for url in &a.prs {
+            lines.push(Line::styled(
+                format!("opened or mentioned: {url}"),
+                Color::Cyan,
+            ));
         }
     }
     lines.push(Line::raw(""));
-    lines.push(Line::styled(format!("log: {}", run.log.display()), DIM));
-    if let Some(p) = &run.kept_worktree {
+    if let Some(dir) = a.cwd.as_ref().filter(|_| a.external) {
+        lines.push(Line::styled(format!("directory: {}", dir.display()), DIM));
+    }
+    if !a.log.as_os_str().is_empty() {
+        let what = if a.external { "session file" } else { "log" };
+        lines.push(Line::styled(format!("{what}: {}", a.log.display()), DIM));
+    }
+    if let Some(p) = &a.kept_worktree {
         lines.push(Line::styled(
             format!("worktree kept: {}", p.display()),
             Color::Yellow,
         ));
+    }
+    lines
+}
+
+/// The end of an imported session's conversation: who said what, most recent last.
+fn thread_lines(a: &Agent, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![];
+    for turn in &a.thread {
+        let (who, color, cap) = if turn.role == "user" {
+            ("you".to_string(), Color::Cyan, 8)
+        } else {
+            (a.backend.clone(), Color::Magenta, REPLY_LINES)
+        };
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(who, Style::new().bold().fg(color)));
+        let md = markdown::render(&turn.text, width);
+        let cut = md.len() > cap;
+        lines.extend(md.into_iter().take(cap));
+        if cut {
+            lines.push(Line::styled("…", DIM));
+        }
     }
     lines
 }
@@ -321,7 +371,7 @@ pub fn build(
     diff_text: Option<&str>,
     diff_err: Option<&str>,
     width: usize,
-    claude: Option<(&ClaudeRun, &str)>,
+    linked: Vec<Line<'static>>,
     merge_block: Option<&str>,
 ) -> DetailView {
     let mut t: Vec<Line<'static>> = vec![];
@@ -336,9 +386,8 @@ pub fn build(
         t.push(Line::styled(reason.to_string(), Color::Red));
     }
     t.push(Line::raw(""));
-    if let Some((run, spinner)) = claude {
-        t.extend(claude_section(run, spinner, width));
-        t.push(Line::raw(""));
+    if !linked.is_empty() {
+        t.extend(linked);
     }
 
     let mut meta = vec![Span::styled(format!("@{}", item.author), Color::Blue)];

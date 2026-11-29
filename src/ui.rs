@@ -1,16 +1,21 @@
-use crate::app::{App, Mode, Tab};
-use crate::detail::{self, DetailView};
+use crate::agents::{self, Agent, State};
+use crate::app::{nav, App, Mode, Pane, Tab};
+use crate::detail::{self, state_mark, DetailView};
 use crate::gh::{Ci, Item, Kind, Label};
 use chrono::Utc;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
 
 pub(crate) const DIM: Color = Color::Indexed(245);
 const SEL_BG: Color = Color::Indexed(238);
-const WIDE_MIN: u16 = 110;
+/// From this terminal width all four columns are drawn.
+const ALL_COLUMNS_MIN: u16 = 150;
+/// From here to `ALL_COLUMNS_MIN` the focused column and the details are drawn; below it only
+/// the focused column.
+const PAIR_MIN: u16 = 90;
 const LABEL_MAX: usize = 16;
 /// CodeRabbit's orange.
 pub(crate) const RABBIT: Color = Color::Indexed(208);
@@ -132,11 +137,11 @@ fn item_line(
     fresh: bool,
     width: usize,
     show_author: bool,
-    busy: Option<&'static str>,
+    busy: Option<(&'static str, Color)>,
     prefix: &str,
 ) -> Line<'static> {
-    let mut spans = vec![if let Some(glyph) = busy {
-        Span::styled(glyph, Color::Magenta)
+    let mut spans = vec![if let Some((glyph, color)) = busy {
+        Span::styled(glyph, color)
     } else if fresh {
         Span::styled("◆", Color::Magenta)
     } else {
@@ -153,7 +158,8 @@ fn item_line(
     if !prefix.is_empty() {
         spans.push(Span::styled(prefix.to_string(), DIM));
     }
-    let num = format!("#{:<5}", i.number);
+    let label = i.ref_label();
+    let num = format!("{label:<w$}", w = label.chars().count().max(5) + 1);
     let right = if show_author {
         format!("  {} · {:>4}", i.author, age(i.updated_at, Utc::now()))
     } else {
@@ -218,69 +224,484 @@ fn item_line(
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    app.wide = area.width >= WIDE_MIN;
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
         Constraint::Length(1),
     ])
     .areas(area);
+    app.body_area = body;
+    app.all_columns = area.width >= ALL_COLUMNS_MIN;
+    app.agent_area = Rect::default();
+    app.detail_area = Rect::default();
+    app.divs = [Rect::default(); 3];
+    for l in &mut app.lists {
+        l.area = Rect::default();
+    }
     draw_header(f, app, header);
 
-    if app.detail_open && !app.wide {
-        draw_detail(f, app, body);
-    } else if app.detail_open {
-        let [l, r] =
-            Layout::horizontal([Constraint::Percentage(45), Constraint::Min(40)]).areas(body);
-        draw_list(f, app, l);
-        draw_detail(f, app, r);
+    let first_load = app.last_ok.is_none() && app.prs.is_empty() && app.issues.is_empty();
+    if first_load {
+        draw_items(f, app, body, Tab::Prs);
+    } else if app.all_columns {
+        let total = body.width;
+        let mut widths = [0u16; 4];
+        let mut used = 0;
+        for (i, w) in widths.iter_mut().enumerate().take(3) {
+            *w = (total * app.weights[i] / 100).max(14);
+            used += *w;
+        }
+        widths[3] = total.saturating_sub(used).max(14);
+        let cols = Layout::horizontal(widths.map(Constraint::Length)).split(body);
+        for (i, d) in app.divs.iter_mut().enumerate() {
+            *d = Rect {
+                x: cols[i].right().saturating_sub(1),
+                width: 2,
+                ..cols[i]
+            };
+        }
+        for (i, pane) in nav::ORDER.into_iter().enumerate() {
+            draw_pane(f, app, cols[i], pane);
+        }
+    } else if area.width >= PAIR_MIN {
+        let shown = app.subject_pane();
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .areas(body);
+        draw_pane(f, app, left, shown);
+        draw_pane(f, app, right, Pane::Detail);
     } else {
-        draw_list(f, app, body);
+        let shown = app.pane;
+        draw_pane(f, app, body, shown);
     }
     draw_footer(f, app, footer);
     if matches!(app.mode, Mode::Help) {
         draw_help(f, area);
     }
+    if matches!(app.mode, Mode::Compose(_)) {
+        draw_compose(f, app, area);
+    }
+    if matches!(app.mode, Mode::Goto(_)) {
+        draw_goto(f, app, area);
+    }
+}
+
+fn draw_pane(f: &mut Frame, app: &mut App, area: Rect, pane: Pane) {
+    match pane {
+        Pane::Issues => draw_items(f, app, area, Tab::Issues),
+        Pane::Prs => draw_items(f, app, area, Tab::Prs),
+        Pane::Agents => draw_agents(f, app, area),
+        Pane::Detail => draw_detail(f, app, area),
+    }
+}
+
+/// The border of a column: bright with focus, normal when it shows something linked to the
+/// selection, dim otherwise.
+fn column_border(app: &App, pane: Pane) -> Color {
+    if app.pane == pane {
+        Color::Yellow
+    } else {
+        DIM
+    }
+}
+
+/// How the selected row of a column looks: strong when it has focus, plain when it is the row
+/// linked to what is selected elsewhere, none when nothing in the column is linked.
+fn selection_style(app: &App, pane: Pane) -> Style {
+    let col = match pane {
+        Pane::Issues => 0,
+        Pane::Agents => 1,
+        _ => 2,
+    };
+    if app.pane == pane || (app.pane == Pane::Detail && app.last_list == pane) {
+        Style::new().bg(SEL_BG).bold()
+    } else if app.aligned[col] {
+        Style::new().bg(SEL_BG)
+    } else {
+        Style::new()
+    }
+}
+
+/// Rows linked to the selection get a faint background so a whole chain reads across columns.
+const LINK_BG: Color = Color::Indexed(235);
+
+/// The prompt editor: a centered window with the backend chips, the wrapped text and key hints.
+fn draw_compose(f: &mut Frame, app: &mut App, area: Rect) {
+    let Mode::Compose(c) = &mut app.mode else {
+        return;
+    };
+    let w = area.width.saturating_sub(4).clamp(30, 110);
+    let h = (area.height * 7 / 10).clamp(10, area.height.saturating_sub(2).max(10));
+    let h = h.min(area.height);
+    let w = w.min(area.width);
+    let r = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Color::Yellow)
+        .title(Line::styled(
+            format!(" {} ", c.title),
+            Style::new().bold().fg(Color::Yellow),
+        ));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    if inner.height < 4 || inner.width < 10 {
+        return;
+    }
+
+    let mut chips: Vec<(Rect, usize)> = vec![];
+    let mut spans = vec![Span::styled(" agents ", DIM)];
+    let mut x = inner.x + 8;
+    for (i, name) in c.backends.iter().enumerate() {
+        let on = c.chosen[i];
+        let text = format!(" {} {name} ", if on { "[x]" } else { "[ ]" });
+        let wd = text.chars().count() as u16;
+        chips.push((
+            Rect {
+                x,
+                y: inner.y,
+                width: wd,
+                height: 1,
+            },
+            i,
+        ));
+        spans.push(Span::styled(
+            text,
+            if on {
+                Style::new().bold().fg(Color::Black).bg(Color::Yellow)
+            } else {
+                Style::new().fg(DIM)
+            },
+        ));
+        spans.push(Span::raw(" "));
+        x += wd + 1;
+    }
+    if c.target == crate::app::Target::New && c.backends.len() > 1 {
+        spans.push(Span::styled(" tab cycles · click toggles", DIM));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect { height: 1, ..inner },
+    );
+    let text_area = Rect {
+        x: inner.x + 1,
+        y: inner.y + 2,
+        width: inner.width.saturating_sub(2),
+        height: inner.height.saturating_sub(4),
+    };
+    c.area
+        .fit(text_area.width as usize, text_area.height as usize);
+    let chars: Vec<char> = c.area.text().chars().collect();
+    let rows = c.area.rows(text_area.width as usize);
+    let lines: Vec<Line> = rows
+        .iter()
+        .skip(c.area.scroll)
+        .take(text_area.height as usize)
+        .map(|r| Line::raw(chars[r.clone()].iter().collect::<String>()))
+        .collect();
+    if chars.is_empty() {
+        f.render_widget(
+            Paragraph::new("Describe the task. Paste as much as you like.")
+                .style(Style::new().fg(DIM).italic()),
+            text_area,
+        );
+    } else {
+        f.render_widget(Paragraph::new(lines), text_area);
+    }
+    let (row, col) = c.area.cursor_pos(text_area.width as usize);
+    if row >= c.area.scroll && row - c.area.scroll < text_area.height as usize {
+        f.set_cursor_position((
+            text_area.x + col as u16,
+            text_area.y + (row - c.area.scroll) as u16,
+        ));
+    }
+    let hint = format!(
+        " enter run · \\⏎ or alt+⏎ newline · esc cancel (keeps the draft) · {} chars",
+        c.area.len()
+    );
+    f.render_widget(
+        Paragraph::new(truncate(&hint, inner.width as usize)).style(Style::new().fg(DIM)),
+        Rect {
+            y: inner.y + inner.height - 1,
+            height: 1,
+            ..inner
+        },
+    );
+    app.compose_chips = chips;
+}
+
+/// `→#12` when an issue's agent opened a PR.
+fn pr_chip(a: &Agent) -> Option<String> {
+    if a.origin.is_pr {
+        return None;
+    }
+    let n = a.prs.first()?.rsplit('/').next()?;
+    Some(format!("→#{n}"))
+}
+
+/// Two letters that say which CLI an agent is: `cc` Claude Code, `cx` Codex, `pi`.
+fn backend_tag(backend: &str) -> String {
+    match backend {
+        "claude" => "cc".into(),
+        "codex" => "cx".into(),
+        other => other.chars().take(2).collect(),
+    }
+}
+
+fn agent_row(a: &Agent, spinner: &str, now: u64, width: usize) -> Line<'static> {
+    let (glyph, color) = state_mark(a, spinner);
+    let what = a.origin.label();
+    let tag = backend_tag(&a.backend);
+    let right = format!("{:>4}", short_age(a.age_secs(now)));
+    let chip = pr_chip(a).map(|c| format!("{c} "));
+    let what_w = if what.is_empty() {
+        0
+    } else {
+        what.chars().count() + 1
+    };
+    let used = 3
+        + tag.chars().count()
+        + 1
+        + what_w
+        + chip.as_ref().map_or(0, |c| c.chars().count())
+        + right.chars().count()
+        + 1;
+    let room = width.saturating_sub(used);
+    let head = truncate(&a.headline(), room);
+    let pad = room.saturating_sub(head.chars().count());
+    let head_style = match a.state {
+        State::NeedsInput => Style::new().fg(Color::Yellow),
+        State::Failed => Style::new().fg(Color::Red),
+        State::Done => Style::new().fg(DIM),
+        State::Running => Style::new(),
+    };
+    let mut spans = vec![
+        Span::styled(format!(" {glyph} "), color),
+        Span::styled(format!("{tag} "), DIM),
+    ];
+    if !what.is_empty() {
+        spans.push(Span::styled(what, Color::Blue));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled(head, head_style));
+    spans.push(Span::raw(" ".repeat(pad + 1)));
+    if let Some(c) = chip {
+        spans.push(Span::styled(c, Color::Cyan));
+    }
+    spans.push(Span::styled(right, DIM));
+    Line::from(spans)
+}
+
+fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(column_border(app, Pane::Agents))
+        .title(Line::styled(
+            if app.focus.is_some() {
+                format!(
+                    " Agents {}/{} ",
+                    app.visible_agent_ids().len(),
+                    app.agent_count()
+                )
+            } else if app.attention_count() > 0 {
+                format!(" Agents {} ?{} ", app.agent_count(), app.attention_count())
+            } else {
+                format!(" Agents {} ", app.agent_count())
+            },
+            Style::new().bold(),
+        ));
+    let inner = block.inner(area);
+    app.agent_area = inner;
+    let (now, spinner) = (agents::now_secs(), app.spinner());
+    let mut rows: Vec<ListItem> = vec![];
+    let mut ids: Vec<Option<String>> = vec![];
+    let mut sel_row = None;
+    for (group, idxs) in app.agent_groups() {
+        if !rows.is_empty() {
+            rows.push(ListItem::new(Line::raw("")));
+            ids.push(None);
+        }
+        let color = match group {
+            agents::Group::NeedsInput => Color::Yellow,
+            agents::Group::Ready => Color::Green,
+            agents::Group::Running => Color::Magenta,
+            agents::Group::Done => DIM,
+        };
+        rows.push(ListItem::new(Line::from(vec![
+            Span::styled(format!(" {}", group.title()), Style::new().bold().fg(color)),
+            Span::styled(format!("  {}", idxs.len()), DIM),
+        ])));
+        ids.push(None);
+        for i in idxs {
+            let a = &app.agents[i];
+            if app.agent_sel.as_deref() == Some(a.id.as_str()) {
+                sel_row = Some(rows.len());
+            }
+            let mut item = ListItem::new(agent_row(a, spinner, now, inner.width as usize));
+            if app.is_linked(Pane::Agents, &a.id) {
+                item = item.style(Style::new().bg(LINK_BG));
+            }
+            rows.push(item);
+            ids.push(Some(a.id.clone()));
+        }
+    }
+    app.agent_row_ids = ids;
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(if app.focus.is_some() {
+                "no agent linked\n\nz shows everything"
+            } else {
+                "no agents yet\n\nselect a PR or issue and press n"
+            })
+            .style(Style::new().fg(DIM))
+            .alignment(Alignment::Center)
+            .block(block),
+            area,
+        );
+        return;
+    }
+    // Keep the group header in view when its first agent is selected.
+    if let Some(sel) = sel_row {
+        if app.agent_state.offset() >= sel.saturating_sub(1) {
+            *app.agent_state.offset_mut() = sel.saturating_sub(1);
+        }
+    }
+    app.agent_state.select(sel_row);
+    let list = List::new(rows)
+        .block(block)
+        .highlight_style(selection_style(app, Pane::Agents));
+    f.render_stateful_widget(list, area, &mut app.agent_state);
+}
+
+/// What an item or agent is linked to, as lines at the top of its details.
+fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let l = &app.links;
+    if l.issues.is_empty() && l.agents.is_empty() && l.prs.is_empty() {
+        return vec![];
+    }
+    let (now, spinner) = (agents::now_secs(), app.spinner());
+    let label = |s: &str| Span::styled(format!(" {s:<6}"), DIM);
+    // Width of the marker `guess` adds, so a title can make room for it.
+    let mark = |id: &str| {
+        l.inferred
+            .iter()
+            .find(|(g, _)| g == id)
+            .map_or(0, |(_, p)| format!("  inferred {p}%").chars().count())
+    };
+    let guess = |id: &str| {
+        l.inferred
+            .iter()
+            .find(|(g, _)| g == id)
+            .map(|(_, p)| Span::styled(format!("  inferred {p}%"), Style::new().fg(DIM).italic()))
+    };
+    let mut out = vec![detail::section("Linked", vec![], width)];
+    for id in &l.issues {
+        if let Some(i) = app.item_by_id(id) {
+            let mut spans = vec![
+                label("Issue"),
+                Span::styled(format!("{} ", i.short()), Color::Blue),
+                Span::raw(truncate(
+                    &one_line(&i.title, 200),
+                    width.saturating_sub(9 + i.short().chars().count() + mark(id)),
+                )),
+            ];
+            spans.extend(guess(id));
+            out.push(Line::from(spans));
+        }
+    }
+    for id in &l.agents {
+        if let Some(a) = app.agents.iter().find(|a| &a.id == id) {
+            let (glyph, color) = state_mark(a, spinner);
+            let mut spans = vec![
+                label("Agent"),
+                Span::styled(format!("{glyph} "), color),
+                Span::styled(format!("{} ", backend_tag(&a.backend)), DIM),
+                Span::raw(truncate(&a.headline(), width.saturating_sub(21 + mark(id)))),
+                Span::styled(format!("  {}", short_age(a.age_secs(now))), DIM),
+            ];
+            spans.extend(guess(id));
+            out.push(Line::from(spans));
+        }
+    }
+    for id in &l.prs {
+        if let Some(p) = app.item_by_id(id) {
+            let mut spans = vec![
+                label("PR"),
+                ci_span(p.ci),
+                Span::styled(format!(" {}#{} ", p.repo, p.number), Color::Blue),
+                Span::raw(truncate(
+                    &one_line(&p.title, 200),
+                    width.saturating_sub(
+                        12 + p.repo.chars().count() + p.number.to_string().len() + mark(id),
+                    ),
+                )),
+            ];
+            spans.extend(guess(id));
+            out.push(Line::from(spans));
+        }
+    }
+    out.push(Line::raw(""));
+    out
+}
+
+/// The details of the selected agent: where it is linked, then its report or conversation.
+fn draw_agent_page(f: &mut Frame, app: &mut App, area: Rect) {
+    let border = column_border(app, Pane::Detail);
+    let title = app
+        .selected_agent()
+        .map(|a| format!(" Agent · {} ", a.backend))
+        .unwrap_or_else(|| " Agent ".into());
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title(Line::styled(title, Style::new().bold()));
+    let inner = block.inner(area);
+    app.detail_area = area;
+    f.render_widget(block, area);
+    let Some(a) = app.selected_agent() else {
+        return;
+    };
+    let mut lines = linked_lines(app, inner.width as usize);
+    lines.extend(detail::agent_section(
+        a,
+        app.spinner(),
+        agents::now_secs(),
+        inner.width as usize,
+    ));
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = p.line_count(inner.width) as u16;
+    app.detail_scroll = app.detail_scroll.min(total.saturating_sub(inner.height));
+    f.render_widget(p.scroll((app.detail_scroll, 0)), inner);
 }
 
 fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
-    let open = |v: &[Item]| v.iter().filter(|i| i.gone.is_none()).count();
-    let tabs = [
-        (Tab::Prs, "PRs", open(&app.prs)),
-        (Tab::Issues, "Issues", open(&app.issues)),
-    ];
-    let mut spans = vec![Span::raw(" ")];
-    let mut x = area.x + 1;
-    for (n, (tab, name, count)) in tabs.iter().enumerate() {
-        let label = format!(" {name} {count} ");
-        let w = label.chars().count() as u16;
-        app.tab_areas[n] = Rect {
-            x,
-            y: area.y,
-            width: w,
-            height: 1,
-        };
-        let style = if app.tab == *tab {
-            Style::new().bold().fg(Color::Black).bg(Color::Yellow)
-        } else {
-            Style::new().fg(DIM)
-        };
-        spans.push(Span::styled(label, style));
-        spans.push(Span::raw(" "));
-        x += w + 1;
-    }
+    let mut spans = vec![Span::styled(" pane ", Style::new().bold())];
     if app.mine {
         spans.push(Span::styled("mine ", Color::Cyan));
     }
-    if !app.filter.is_empty() {
-        spans.push(Span::styled(format!("/{} ", app.filter), Color::Cyan));
+    if let Some(f) = &app.focus {
+        spans.push(Span::styled(
+            format!(" focus: {} ", f.label),
+            Style::new().bold().fg(Color::Black).bg(Color::Cyan),
+        ));
+        spans.push(Span::styled(" z or esc shows everything ", DIM));
     }
-
+    if !app.active_filter().is_empty() {
+        spans.push(Span::styled(
+            format!("/{} ", app.active_filter()),
+            Color::Cyan,
+        ));
+    }
     let mut right = vec![];
     let running = app.running_count();
     if running > 0 {
         right.push(Span::styled(
-            format!("{} {running} claude   ", app.spinner()),
+            format!("{} {running} running   ", app.spinner()),
             Color::Magenta,
         ));
     }
@@ -308,12 +729,43 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
+/// The column title: its count, and for issues the view and how many stale ones it leaves out.
+fn items_title(app: &App, tab: Tab, name: &str, open: usize) -> String {
+    let mut t = if app.focus.is_some() {
+        format!(" {name} {}/{open}", app.visible_of(tab).len())
+    } else {
+        format!(" {name} {open}")
+    };
+    if tab == Tab::Issues {
+        t.push_str(&format!(" · {}", app.issue_view.name()));
+        let hidden = app.stale_hidden();
+        if hidden > 0 {
+            t.push_str(&format!(" · {hidden} stale hidden"));
+        }
+    }
+    t.push(' ');
+    t
+}
+
+fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
+    let (pane, name, idx) = match tab {
+        Tab::Issues => (Pane::Issues, "Issues", 0),
+        Tab::Prs => (Pane::Prs, "PRs", 1),
+    };
+    let open = app
+        .items_of(tab)
+        .iter()
+        .filter(|i| i.gone.is_none())
+        .count();
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(DIM);
+        .border_style(column_border(app, pane))
+        .title(Line::styled(
+            items_title(app, tab, name, open),
+            Style::new().bold(),
+        ));
     let inner = block.inner(area);
-    app.list_area = inner;
+    app.lists[idx].area = inner;
     let width = inner.width as usize;
     let show_author = width >= 60;
 
@@ -321,51 +773,59 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     let mut sel_row = None;
     let mut sel_group_head = false;
     let mut last_repo = String::new();
-    let tree = app.visible_rows();
+    let groups: std::collections::HashMap<String, (String, String)> = app
+        .items_of(tab)
+        .iter()
+        .map(|i| (i.id.clone(), app.group_info(tab, i)))
+        .collect();
+    let tree = app.rows_incl_folded(tab);
     let visible: Vec<&Item> = tree.iter().map(|(i, _)| *i).collect();
     let mut group_counts: std::collections::HashMap<&str, usize> = Default::default();
     for i in &visible {
         if i.gone.is_none() {
-            *group_counts.entry(i.repo_full.as_str()).or_default() += 1;
+            *group_counts.entry(groups[&i.id].0.as_str()).or_default() += 1;
         }
-        group_counts.entry(i.repo_full.as_str()).or_default();
+        group_counts.entry(groups[&i.id].0.as_str()).or_default();
     }
+    let sel = app.sel_of(tab).cloned();
     for (i, prefix) in &tree {
-        if i.repo_full != last_repo {
-            last_repo = i.repo_full.clone();
+        let folded = app.is_folded(tab, &groups[&i.id].0);
+        if groups[&i.id].0 != last_repo {
+            last_repo = groups[&i.id].0.clone();
             let head = Line::from(vec![
                 Span::styled(
-                    format!(" {}", i.repo),
+                    format!(" {}{}", if folded { "▸ " } else { "" }, groups[&i.id].1),
                     Style::new().bold().fg(Color::Yellow),
                 ),
-                Span::styled(format!("  {}", group_counts[i.repo_full.as_str()]), DIM),
+                Span::styled(format!("  {}", group_counts[groups[&i.id].0.as_str()]), DIM),
             ]);
             rows.push(ListItem::new(head));
             ids.push(None);
         }
-        if app.selected.as_deref() == Some(i.id.as_str()) {
+        if folded {
+            continue;
+        }
+        if sel.as_deref() == Some(i.id.as_str()) {
             sel_row = Some(rows.len());
             sel_group_head = ids.last().is_some_and(|id| id.is_none());
         }
         let fresh = app.fresh.contains(&i.id);
-        let busy = app.is_busy(&i.id).then(|| app.spinner());
-        rows.push(ListItem::new(item_line(
-            i,
-            fresh,
-            width,
-            show_author,
-            busy,
-            prefix,
-        )));
+        let busy = app.agent_badge(i);
+        let line = item_line(i, fresh, width, show_author, busy, prefix);
+        let mut item = ListItem::new(line);
+        if app.is_linked(pane, &i.id) {
+            item = item.style(Style::new().bg(LINK_BG));
+        }
+        rows.push(item);
         ids.push(Some(i.id.clone()));
     }
-    app.row_ids = ids;
-    app.list_state.select(sel_row);
+    app.lists[idx].row_ids = ids;
+    app.lists[idx].state.select(sel_row);
     // Keep a group's header in view when its first row is selected.
     if let (Some(sel), true) = (sel_row, sel_group_head) {
         let head = sel - 1;
-        if app.list_state.offset() > head {
-            *app.list_state.offset_mut() = head;
+        if app.lists[idx].state.offset() > head {
+            *app.lists[idx].state.offset_mut() = head;
         }
     }
 
@@ -374,10 +834,14 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
             draw_loading(f, app, area, block);
         } else {
             f.render_widget(
-                Paragraph::new("nothing open")
-                    .style(Style::new().fg(DIM))
-                    .alignment(Alignment::Center)
-                    .block(block),
+                Paragraph::new(if app.focus.is_some() {
+                    "nothing linked"
+                } else {
+                    "nothing open"
+                })
+                .style(Style::new().fg(DIM))
+                .alignment(Alignment::Center)
+                .block(block),
                 area,
             );
         }
@@ -385,8 +849,109 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let list = List::new(rows)
         .block(block)
-        .highlight_style(Style::new().bg(SEL_BG).bold());
-    f.render_stateful_widget(list, area, &mut app.list_state);
+        .highlight_style(selection_style(app, pane));
+    f.render_stateful_widget(list, area, &mut app.lists[idx].state);
+}
+
+/// The go-to search window: a query line and the matching issues, agents and PRs.
+fn draw_goto(f: &mut Frame, app: &mut App, area: Rect) {
+    let Mode::Goto(g) = &app.mode else {
+        return;
+    };
+    let (input, sel) = (g.input.clone(), g.sel);
+    let rows = app.goto_rows(&input);
+    let w = area.width.saturating_sub(4).clamp(30, 100);
+    let h = (area.height * 6 / 10)
+        .clamp(8, area.height.saturating_sub(2).max(8))
+        .min(area.height);
+    let r = Rect {
+        x: area.x + (area.width.saturating_sub(w)) / 2,
+        y: area.y + (area.height.saturating_sub(h)) / 2,
+        width: w.min(area.width),
+        height: h,
+    };
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Color::Yellow)
+        .title(Line::styled(
+            " go to ",
+            Style::new().bold().fg(Color::Yellow),
+        ));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    if inner.height < 3 {
+        return;
+    }
+    let hint = if input.is_empty() {
+        "   linked to the selection · type to search issues, agents and PRs"
+    } else {
+        ""
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" › ", Style::new().bold().fg(Color::Yellow)),
+            Span::raw(input.clone()),
+            Span::styled("█", DIM),
+            Span::styled(hint, DIM),
+        ])),
+        Rect { height: 1, ..inner },
+    );
+    let list_area = Rect {
+        y: inner.y + 2,
+        height: inner.height.saturating_sub(3),
+        ..inner
+    };
+    let width = list_area.width as usize;
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|r| {
+            let (tag, color) = match r.pane {
+                Pane::Issues => ("issue", Color::Green),
+                Pane::Agents => ("agent", Color::Magenta),
+                _ => ("pr   ", Color::Blue),
+            };
+            let note = r.note.clone();
+            let room = width.saturating_sub(12 + note.chars().count());
+            Line::from(vec![
+                Span::styled(if r.linked { " ◆ " } else { "   " }, Color::Cyan),
+                Span::styled(format!("{tag} "), color),
+                Span::raw(truncate(&r.title, room)),
+                Span::styled(format!("  {note}"), DIM),
+            ])
+            .into()
+        })
+        .collect();
+    let mut state = ListState::default();
+    if !rows.is_empty() {
+        state.select(Some(sel.min(rows.len() - 1)));
+    }
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(if input.is_empty() {
+                "nothing is linked to the selection yet: type to search"
+            } else {
+                "no matches"
+            })
+            .style(Style::new().fg(DIM)),
+            list_area,
+        );
+    } else {
+        f.render_stateful_widget(
+            List::new(items).highlight_style(Style::new().bg(SEL_BG).bold()),
+            list_area,
+            &mut state,
+        );
+    }
+    f.render_widget(
+        Paragraph::new(" enter go · ↑↓ choose · esc cancel · ◆ linked to the selection")
+            .style(Style::new().fg(DIM)),
+        Rect {
+            y: inner.y + inner.height - 1,
+            height: 1,
+            ..inner
+        },
+    );
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -481,19 +1046,38 @@ fn rows_before(lines: &[Line<'static>], upto: usize, width: u16) -> u16 {
 }
 
 fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
+    if app.show_agent {
+        draw_agent_page(f, app, area);
+        return;
+    }
+    let border = column_border(app, Pane::Detail);
     let Some(item) = app.selected_item() else {
-        f.render_widget(Block::bordered().border_type(BorderType::Rounded), area);
+        f.render_widget(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(border),
+            area,
+        );
+        app.detail_area = area;
         return;
     };
     let kind = if item.kind == Kind::Pr { "PR" } else { "Issue" };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Color::Yellow)
+        .border_style(border)
         .title(Line::from(vec![
             Span::styled(format!(" {kind} "), Style::new().bold()),
-            Span::styled(format!("{}#{} ", item.repo_full, item.number), Color::Blue),
+            Span::styled(
+                if item.source == crate::gh::Source::Linear {
+                    format!("{} ", item.ident)
+                } else {
+                    format!("{}#{} ", item.repo_full, item.number)
+                },
+                Color::Blue,
+            ),
         ]));
     let inner = block.inner(area);
+    app.detail_area = area;
     f.render_widget(block, area);
     app.check_hits.clear();
 
@@ -506,7 +1090,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
             diff,
             err,
             inner.width as usize,
-            app.runs.get(&item.id).map(|r| (r, app.spinner())),
+            linked_lines(app, inner.width as usize),
             if item.gone.is_none() {
                 app.merge_block_reason(&item)
             } else {
@@ -580,6 +1164,21 @@ fn keys(pairs: &[(&str, &str)]) -> Vec<Span<'static>> {
     v
 }
 
+/// A note naming search terms that were not understood, for the filter line.
+fn filter_problems(app: &App) -> String {
+    let tab = match app.subject_pane() {
+        Pane::Issues => Tab::Issues,
+        Pane::Prs => Tab::Prs,
+        _ => return String::new(),
+    };
+    let bad = app.filter_problems(tab);
+    if bad.is_empty() {
+        String::new()
+    } else {
+        format!("   not understood: {}", bad.join(" "))
+    }
+}
+
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let right = if matches!(app.mode, Mode::Normal) {
         refresh_spans(app)
@@ -589,25 +1188,34 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let line = match &app.mode {
         Mode::Filter => Line::from(vec![
             Span::styled(" /", Color::Cyan),
-            Span::raw(app.filter.clone()),
+            Span::raw(app.active_filter().to_string()),
             Span::styled("█", DIM),
             Span::styled("   enter keep · esc clear", DIM),
+            Span::styled(filter_problems(app), Style::new().fg(Color::Red)),
         ]),
-        Mode::Claude => {
-            let room = (area.width as usize).saturating_sub(40);
-            let shown = if app.input.chars().count() > room {
-                let skip = app.input.chars().count() - room;
-                format!("…{}", app.input.chars().skip(skip + 1).collect::<String>())
-            } else {
-                app.input.clone()
-            };
+        Mode::Compose(_) => Line::styled(" writing an agent prompt", DIM),
+        Mode::Goto(_) => Line::styled(" go to: issues, agents and PRs", DIM),
+        Mode::StopAgent(id) => {
+            let what = app
+                .agents
+                .iter()
+                .find(|a| &a.id == id)
+                .map(|a| format!("{} on {}#{}", a.backend, a.origin.repo, a.origin.number))
+                .unwrap_or_default();
             Line::from(vec![
-                Span::styled(" claude› ", Style::new().bold().fg(Color::Magenta)),
-                Span::raw(shown),
-                Span::styled("█", DIM),
-                Span::styled("   enter run · esc cancel", DIM),
+                Span::styled(
+                    format!(" Stop {what}? "),
+                    Style::new().bold().fg(Color::Yellow),
+                ),
+                Span::styled("y/N", DIM),
             ])
         }
+        Mode::Rename(_) => Line::from(vec![
+            Span::styled(" name: ", Color::Cyan),
+            Span::raw(app.input.clone()),
+            Span::styled("█", DIM),
+            Span::styled("   enter save · empty resets · esc cancel", DIM),
+        ]),
         Mode::Comment => Line::from(vec![
             Span::styled(" comment: ", Color::Cyan),
             Span::raw(app.input.clone()),
@@ -623,10 +1231,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 crate::gh::Op::Draft => "Convert to draft".to_string(),
                 crate::gh::Op::Comment(_) => "Comment".to_string(),
             };
-            let target = app
-                .selected_item()
-                .map(|i| format!("{}#{}", i.repo, i.number))
-                .unwrap_or_default();
+            let target = app.selected_item().map(|i| i.short()).unwrap_or_default();
             Line::from(vec![
                 Span::styled(
                     format!(" {what} {target}? "),
@@ -645,12 +1250,64 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ),
             None => {
                 let mut p = vec![
-                    ("↑↓", "move"),
-                    ("enter", "open"),
+                    ("←→", "column"),
+                    ("g", "go to"),
+                    (
+                        "z",
+                        if app.focus.is_some() {
+                            "unfocus"
+                        } else {
+                            "focus"
+                        },
+                    ),
                     ("o", "browser"),
-                    ("/", "filter"),
-                    ("i", "mine"),
                 ];
+                let has_agent = app
+                    .selected_item()
+                    .is_some_and(|i| !app.agents_for(&i).is_empty());
+                let talk = if has_agent {
+                    "message agent"
+                } else {
+                    "new agent"
+                };
+                match app.subject_pane() {
+                    Pane::Agents => {
+                        let verb = match app.selected_agent() {
+                            Some(a) if a.is_running() => "(running)",
+                            Some(a) if a.state == State::NeedsInput => "answer",
+                            _ => "message",
+                        };
+                        p.extend([("↑↓", "move"), ("enter", verb)]);
+                        match app.selected_agent().map(|a| a.is_running()) {
+                            Some(true) => p.push(("x", "stop")),
+                            Some(false) => p.push(("x", "dismiss")),
+                            None => {}
+                        }
+                        p.extend([
+                            ("n", "new"),
+                            ("e", "rename"),
+                            ("p", "pending"),
+                            ("/", "filter"),
+                        ]);
+                    }
+                    _ => p.extend([
+                        (
+                            "↑↓",
+                            if app.pane == Pane::Detail {
+                                "scroll"
+                            } else {
+                                "move"
+                            },
+                        ),
+                        ("enter", talk),
+                        ("tab", "next column"),
+                        ("/", "filter"),
+                    ]),
+                }
+                if app.pane == Pane::Detail && app.tab == Tab::Prs && !app.show_agent {
+                    p.extend([("d", "diff"), ("]", "next file")]);
+                }
+                p.push(("<>", "resize"));
                 if app.tab == Tab::Prs {
                     p.extend([("a", "approve"), ("m", "merge"), ("r", "repair")]);
                     if let Some(item) = app.selected_item().filter(|i| i.gone.is_none()) {
@@ -692,9 +1349,12 @@ fn reserve_for_status(width: u16, right: &[Span]) -> usize {
 }
 
 /// Keeps as many hints as fit in `budget` columns, dropping the least important first.
-/// Importance runs: help, open, move, repair, coderabbit, approve, merge, comment, then the rest.
+/// Importance runs: help, open, move, answer, repair, coderabbit, approve, merge, agent, then the rest.
 fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &'a str)> {
-    const ORDER: [&str; 10] = ["?", "enter", "↑↓", "r", "t", "a", "m", "w", "c", "/"];
+    const ORDER: [&str; 23] = [
+        "?", "enter", "←→", "↑↓", "g", "z", "tab", "r", "t", "a", "m", "n", "w", "x", "c", "p",
+        "e", "v", "/", "d", "]", "<>", "o",
+    ];
     let rank = |k: &str| ORDER.iter().position(|o| *o == k).unwrap_or(ORDER.len());
     let mut by_rank: Vec<usize> = (0..pairs.len()).collect();
     by_rank.sort_by_key(|i| rank(pairs[*i].0));
@@ -719,6 +1379,9 @@ fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &
 /// Refresh state for the bottom bar, plus any repos being refreshed after an action.
 fn refresh_spans(app: &App) -> Vec<Span<'static>> {
     let mut spans = main_refresh_spans(app);
+    if let Some(text) = app.judge_summary() {
+        spans.insert(0, Span::styled(format!("{text}   "), DIM));
+    }
     if !app.repo_refreshing.is_empty() && !app.loading {
         let mut names: Vec<&str> = app
             .repo_refreshing
@@ -775,6 +1438,16 @@ fn main_refresh_spans(app: &App) -> Vec<Span<'static>> {
     }
 }
 
+/// How long ago, in the coarsest unit that still reads well: `45s`, `12m`, `5h`, `171d`.
+pub fn short_age(secs: u64) -> String {
+    match secs {
+        0..=99 => format!("{secs}s"),
+        100..=5999 => format!("{}m", secs / 60),
+        6000..=172_799 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
 /// `45s`, `2m`, `1h`: coarse enough that it only changes when it should be read.
 pub fn short_duration(secs: u64) -> String {
     match secs {
@@ -786,42 +1459,60 @@ pub fn short_duration(secs: u64) -> String {
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let rows = [
-        ("↑↓ j k", "move selection"),
+        ("← →  h l", "move between issues, agents, PRs, details"),
+        ("↑↓ j k", "move in a column; scroll in the details"),
         ("home end", "first / last"),
-        ("enter l →", "open details"),
-        ("esc h ←", "close details / clear filter"),
-        ("space b", "scroll details (page)"),
-        ("tab 1 2", "switch PRs / issues"),
-        ("/", "filter by text"),
+        ("enter", "talk: message the agent here, or start one"),
+        ("g", "go to: search issues, agents and PRs"),
+        ("z", "focus: show only what is linked to the selection"),
+        ("tab", "next of issues / agents / PRs (shift: back)"),
+        ("1 2 3", "jump to issues / agents / PRs"),
+        ("/", "filter the focused column"),
+        ("esc", "clear the filter / back to the list"),
+        ("space b", "scroll the details (page)"),
+        ("< >  , .", "shrink / grow the focused column"),
+        ("drag", "a column border to resize"),
+        ("n", "new agent on the selected issue or PR"),
+        ("s", "message the agent here (never starts one)"),
+        ("e", "rename the selected agent"),
+        ("v", "issues view: attention, team, state, priority, recent"),
+        ("-  =", "fold the selected group / open all groups"),
+        ("p", "next agent that needs input"),
+        ("x", "close PR / issue (confirm); stop or dismiss agent"),
         ("i", "only my items"),
         ("u  F5", "update now"),
         ("o", "open in browser"),
         ("y", "copy URL"),
         ("f", "open first failing check"),
-        ("click", "a check to open it"),
         ("d", "jump to diff (PR details)"),
         ("] [", "next / previous file in diff"),
         ("a", "approve PR (confirm)"),
         ("m", "merge PR (confirm)"),
         ("w", "toggle draft / ready for review (confirm)"),
-        ("x", "close (confirm)"),
         ("c", "comment"),
-        ("r", "repair: run Claude on the PR"),
-        ("t", "resolve CodeRabbit threads with Claude"),
+        ("r", "repair: run an agent on the PR"),
+        ("t", "resolve CodeRabbit threads with an agent"),
         ("q", "quit"),
         ("", "letters are not case sensitive"),
     ];
-    let lines: Vec<Line> = rows
-        .iter()
-        .map(|(k, d)| {
-            Line::from(vec![
-                Span::styled(format!(" {k:<10}"), Style::new().bold().fg(Color::Yellow)),
-                Span::raw(*d),
-            ])
-        })
-        .collect();
-    let h = (lines.len() as u16 + 2).min(area.height);
-    let w = 48.min(area.width);
+    let line_of = |(k, d): &(&str, &str)| {
+        Line::from(vec![
+            Span::styled(format!(" {k:<10}"), Style::new().bold().fg(Color::Yellow)),
+            Span::raw(d.to_string()),
+        ])
+    };
+    let two = area.width >= 110;
+    let cols: Vec<Vec<Line>> = if two {
+        let half = rows.len().div_ceil(2);
+        rows.chunks(half)
+            .map(|c| c.iter().map(line_of).collect())
+            .collect()
+    } else {
+        vec![rows.iter().map(line_of).collect()]
+    };
+    let tall = cols.iter().map(Vec::len).max().unwrap_or(0) as u16;
+    let h = (tall + 2).min(area.height);
+    let w = (if two { 108 } else { 54 }).min(area.width);
     let r = Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height - h) / 2,
@@ -829,21 +1520,30 @@ fn draw_help(f: &mut Frame, area: Rect) {
         height: h,
     };
     f.render_widget(Clear, r);
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Color::Yellow)
-                .title(" keys "),
-        ),
-        r,
-    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Color::Yellow)
+        .title(" keys ");
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let n = cols.len() as u16;
+    for (i, lines) in cols.into_iter().enumerate() {
+        let cw = inner.width / n;
+        f.render_widget(
+            Paragraph::new(lines),
+            Rect {
+                x: inner.x + cw * i as u16,
+                width: cw,
+                ..inner
+            },
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::RunState;
+    use crate::agents::{Agent, Origin, State};
     use crate::config::Config;
     use crate::gh::Snapshot;
     use chrono::Duration;
@@ -872,6 +1572,11 @@ mod tests {
             comments: 0,
             default_branch: "main".into(),
             rabbit: None,
+            closes: vec![],
+            source: crate::gh::Source::Github,
+            ident: String::new(),
+            mine: false,
+            triage: Default::default(),
         }
     }
 
@@ -927,12 +1632,12 @@ mod tests {
     async fn first_row_of_a_group_keeps_its_header_visible() {
         let mut app = app_with_items();
         render(&mut app, 90, 12);
-        let first = app.row_ids.iter().flatten().next().cloned();
+        let first = app.lists[1].row_ids.iter().flatten().next().cloned();
         app.selected = first;
-        *app.list_state.offset_mut() = 1;
+        *app.lists[1].state.offset_mut() = 1;
         let out = render(&mut app, 90, 12);
         assert_eq!(
-            app.list_state.offset(),
+            app.lists[1].state.offset(),
             0,
             "header row is scrolled into view"
         );
@@ -942,7 +1647,7 @@ mod tests {
     #[tokio::test]
     async fn narrow_detail_replaces_list() {
         let mut app = app_with_items();
-        app.detail_open = true;
+        app.pane = Pane::Detail;
         let out = render(&mut app, 80, 12);
         assert!(out.contains("PR"));
         assert!(out.contains("loading"));
@@ -967,7 +1672,7 @@ mod tests {
     async fn help_overlay_lists_keys() {
         let mut app = app_with_items();
         app.mode = Mode::Help;
-        let out = render(&mut app, 100, 30);
+        let out = render(&mut app, 120, 30);
         assert!(out.contains("approve PR"));
         assert!(out.contains("repair"));
         assert!(!out.contains("C  "));
@@ -1208,70 +1913,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_prompt_line_shows_the_editable_prompt() {
+    async fn the_prompt_editor_is_a_modal_with_the_prompt_and_keys() {
         let mut app = app_with_items();
-        app.mode = Mode::Claude;
-        app.input = "rebase and fix checks".into();
-        let out = render(&mut app, 120, 20);
-        assert!(out.contains("claude› rebase and fix checks"));
+        app.edit_agent_prompt("rebase and fix checks".into());
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("New agent on tool#"), "{out}");
+        assert!(out.contains("rebase and fix checks"));
         assert!(out.contains("enter run"));
+        assert!(out.contains("[x] claude"), "the default agent is checked");
     }
 
     #[tokio::test]
-    async fn long_prompts_keep_the_cursor_end_visible() {
+    async fn long_prompts_wrap_inside_the_modal_and_keep_the_end_visible() {
         let mut app = app_with_items();
-        app.mode = Mode::Claude;
-        app.input = format!("{} THE-END", "word ".repeat(60));
-        let out = render(&mut app, 80, 20);
-        assert!(out.contains("THE-END"));
+        let long = format!("{} THE-END", "word ".repeat(300));
+        app.edit_agent_prompt(long);
+        let out = render(&mut app, 100, 30);
+        assert!(out.contains("THE-END"), "the cursor row scrolls into view");
+        for line in out.lines() {
+            assert!(line.chars().count() <= 100);
+        }
+        assert!(
+            out.matches("word").count() > 20,
+            "many wrapped rows are drawn"
+        );
     }
 
-    fn run_for(prompt: &str, state: RunState) -> crate::app::ClaudeRun {
-        crate::app::ClaudeRun {
+    #[tokio::test]
+    async fn multi_line_prompts_keep_their_lines() {
+        let mut app = app_with_items();
+        app.edit_agent_prompt("first line\nsecond line\n\nfourth".into());
+        let out = render(&mut app, 100, 30);
+        let rows: Vec<&str> = out.lines().collect();
+        let at = |needle: &str| rows.iter().position(|l| l.contains(needle)).unwrap();
+        assert_eq!(at("second line"), at("first line") + 1);
+        assert_eq!(at("fourth"), at("second line") + 2);
+    }
+
+    fn agent_for(prompt: &str, state: State) -> Agent {
+        let origin = Origin {
+            item_id: "id1".into(),
             repo: "tool".into(),
             repo_full: "o/tool".into(),
             number: 1,
-            prompt: prompt.into(),
-            started: std::time::Instant::now(),
-            finished: None,
-            state,
-            log: "/tmp/run.log".into(),
-            kept_worktree: None,
-            summary: None,
+            is_pr: true,
+            url: "https://github.com/o/tool/pull/1".into(),
+        };
+        let mut a = Agent::new(
+            format!("run-{prompt}"),
+            "codex".into(),
+            prompt.into(),
+            origin,
+            "/tmp/run.log".into(),
+            agents::now_secs(),
+        );
+        a.state = state;
+        if state != State::Running {
+            a.finished_at = Some(agents::now_secs());
         }
+        a
     }
 
     #[tokio::test]
-    async fn running_claude_shows_at_the_top_of_the_pr_view() {
+    async fn a_running_agent_has_its_own_page_that_names_its_pr() {
         let mut app = app_with_detail(&sample_diff(2));
-        app.runs.insert(
-            "id1".into(),
-            run_for("rebase and fix checks", RunState::Running),
-        );
-        let out = render(&mut app, 130, 40);
-        assert!(out.contains("Claude"));
+        app.agents
+            .push(agent_for("rebase and fix checks", State::Running));
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        let out = render(&mut app, 220, 40);
+        assert!(out.contains("Agent · codex"));
         assert!(out.contains("running"));
         assert!(out.contains("› rebase and fix checks"));
-        assert!(out.contains("1 claude"), "header counts running jobs");
-        let claude_at = out.find("Claude").unwrap();
-        let checks_at = out.find("Checks").unwrap();
-        assert!(
-            claude_at < checks_at,
-            "Claude section sits above the checks"
-        );
+        assert!(out.contains("1 running"), "header counts running agents");
+        assert!(out.contains("── Linked"), "{out}");
+        assert!(out.contains("tool#1"), "the page names the PR it works on");
     }
 
     #[tokio::test]
-    async fn finished_claude_shows_its_reply_log_and_leftover_work() {
+    async fn a_finished_agent_shows_its_reply_log_and_leftover_work() {
         let mut app = app_with_detail(&sample_diff(2));
-        let mut run = run_for("rebase", RunState::Done(0));
-        run.finished = Some(std::time::Instant::now());
-        run.summary = Some(
+        let mut a = agent_for("rebase", State::Done);
+        a.summary = Some(
             "The rebase is stopped partway with one conflict in `CHANGELOG.md`.\n\n- keep both sections".into(),
         );
-        run.kept_worktree = Some("/repo/.claude/worktrees/w".into());
-        app.runs.insert("id1".into(), run);
-        let out = render(&mut app, 130, 50);
+        a.kept_worktree = Some("/state/worktrees/w".into());
+        a.prs.push("https://github.com/o/tool/pull/9".into());
+        app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        let out = render(&mut app, 220, 50);
         assert!(out.contains("done, work left in a worktree"));
         assert!(out.contains("The rebase is stopped partway"));
         assert!(
@@ -1279,33 +2010,40 @@ mod tests {
             "reply is rendered as markdown"
         );
         assert!(out.contains("log: /tmp/run.log"));
-        assert!(out.contains("worktree kept: /repo/.claude/worktrees/w"));
+        assert!(out.contains("worktree kept: /state/worktrees/w"));
+        assert!(
+            out.contains("opened or mentioned: https://github.com/o/tool/pull/9"),
+            "{out}"
+        );
     }
 
     #[tokio::test]
-    async fn failed_and_failed_exit_states_are_explained() {
+    async fn needs_input_and_failed_states_are_explained() {
         let mut app = app_with_detail(&sample_diff(2));
-        app.runs.insert(
-            "id1".into(),
-            run_for("x", RunState::Failed("no local clone of o/r found".into())),
-        );
+        let mut a = agent_for("x", State::Failed);
+        a.error = Some("no local clone of o/r found".into());
+        app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
         let out = render(&mut app, 130, 40);
-        assert!(out.contains("could not run"));
+        assert!(out.contains("✗ failed"));
         assert!(out.contains("no local clone of o/r found"));
+        assert!(out.contains("the agent printed nothing"));
 
-        app.runs
-            .insert("id1".into(), run_for("x", RunState::Done(3)));
+        app.agents[0].state = State::NeedsInput;
+        app.agents[0].error = None;
         let out = render(&mut app, 130, 40);
-        assert!(out.contains("exited 3"));
-        assert!(out.contains("claude printed nothing"));
+        assert!(out.contains("needs input · press s to answer"));
     }
 
     #[tokio::test]
     async fn long_replies_are_cut_with_a_pointer_to_the_log() {
         let mut app = app_with_detail(&sample_diff(2));
-        let mut run = run_for("x", RunState::Done(0));
-        run.summary = Some((0..60).map(|n| format!("line number {n}\n\n")).collect());
-        app.runs.insert("id1".into(), run);
+        let mut a = agent_for("x", State::Done);
+        a.summary = Some((0..60).map(|n| format!("line number {n}\n\n")).collect());
+        app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
         app.detail_scroll = 0;
         let out = render(&mut app, 130, 60);
         assert!(out.contains("rest of the reply is in the log"));
@@ -1313,20 +2051,217 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_prs_do_not_show_the_section() {
+    async fn other_items_do_not_show_the_section() {
         let mut app = app_with_detail(&sample_diff(2));
-        app.runs
-            .insert("some-other-pr".into(), run_for("x", RunState::Running));
+        let mut a = agent_for("x", State::Running);
+        a.origin.item_id = "some-other-pr".into();
+        a.origin.url = "https://github.com/o/other/pull/5".into();
+        app.agents.push(a);
         let out = render(&mut app, 130, 40);
-        assert!(!out.contains("── Claude"));
+        assert!(!out.contains("── Linked"), "nothing is linked to this PR");
     }
 
     #[tokio::test]
-    async fn help_has_no_runs_list_key() {
+    async fn a_prs_details_list_the_agents_linked_to_it() {
+        let mut app = app_with_detail(&sample_diff(2));
+        let mut old = agent_for("first try", State::Done);
+        old.started_at -= 500;
+        old.report = Some("fixed the lint errors".into());
+        app.agents.push(old);
+        app.agents.push(agent_for("second try", State::Running));
+        app.ensure_selection();
+        let out = render(&mut app, 200, 50);
+        assert!(out.contains("── Linked"), "{out}");
+        assert!(out.contains("fixed the lint errors"), "{out}");
+        assert!(out.contains("second try"));
+        assert!(out.contains("cx"), "the CLI tag is shown");
+    }
+
+    fn demo_app() -> App {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Config::default(), tx, Arc::new(tokio::sync::Notify::new()));
+        app.load_demo();
+        app
+    }
+
+    #[tokio::test]
+    async fn wide_terminals_show_the_all_columns_beside_the_list() {
+        let mut app = demo_app();
+        let out = render(&mut app, 235, 50);
+        assert!(app.all_columns);
+        for g in ["Needs input", "Ready for review", "Running", "Done"] {
+            assert!(out.contains(g), "{g}");
+        }
+        assert!(out.contains("PRs") && out.contains("Agents 8 ?3"));
+        assert!(out.contains("lumen-api#482"), "agent rows name their item");
+        assert!(out.contains("→#479"), "an issue run shows the PR it opened");
+    }
+
+    #[tokio::test]
+    async fn moving_through_agents_shows_their_pr_beside_them() {
+        let mut app = demo_app();
+        render(&mut app, 235, 50);
+        app.update(crate::app::Msg::Term(
+            ratatui::crossterm::event::Event::Key(ratatui::crossterm::event::KeyEvent::new(
+                ratatui::crossterm::event::KeyCode::Char('2'),
+                ratatui::crossterm::event::KeyModifiers::NONE,
+            )),
+        ));
+        let out = render(&mut app, 235, 50);
+        println!("{out}");
+        assert!(
+            out.contains("Agent · claude"),
+            "the PR's agent section is shown"
+        );
+        assert!(out.contains("The rate limiter is keyed by API key today"));
+    }
+
+    #[tokio::test]
+    async fn terminals_narrower_than_three_columns_show_only_the_focused_one() {
+        let mut app = demo_app();
+        let out = render(&mut app, 70, 40);
+        assert!(!app.all_columns);
+        assert!(!out.contains("Ready for review"), "the list has focus");
+        app.pane = Pane::Agents;
+        let out = render(&mut app, 70, 40);
+        assert!(out.contains("Ready for review") && out.contains("Needs input"));
+        app.pane = Pane::Detail;
+        let out = render(&mut app, 70, 40);
+        assert!(!out.contains("Ready for review"));
+    }
+
+    #[tokio::test]
+    async fn three_columns_are_always_shown_and_the_details_are_open() {
+        let mut app = demo_app();
+        let out = render(&mut app, 150, 40);
+        assert!(app.all_columns);
+        assert!(out.contains("Agents ") && out.contains("lumen-api"));
+        assert!(
+            out.contains("── Agent ·") || out.contains("PR acme/"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_focused_column_has_the_bright_border() {
+        let mut app = demo_app();
+        render(&mut app, 150, 30);
+        let color_at = |app: &mut App, x: u16| {
+            let mut term = Terminal::new(TestBackend::new(150, 30)).unwrap();
+            term.draw(|f| draw(f, app)).unwrap();
+            term.backend().buffer()[(x, 1)].fg
+        };
+        let agents_x = 0;
+        let list_x = app.lists[1].area.x - 1;
+        let detail_x = app.detail_area.x;
+        assert_eq!(color_at(&mut app, list_x), Color::Yellow);
+        assert_ne!(color_at(&mut app, agents_x), Color::Yellow);
+        app.pane = Pane::Detail;
+        assert_eq!(color_at(&mut app, detail_x), Color::Yellow);
+        assert_ne!(color_at(&mut app, list_x), Color::Yellow);
+    }
+
+    #[tokio::test]
+    async fn an_imported_session_shows_its_conversation_in_the_details() {
+        let mut app = demo_app();
+        let mut a = agent_for("fix the build", State::NeedsInput);
+        a.external = true;
+        a.origin.item_id = String::new();
+        a.origin.url = String::new();
+        a.origin.number = 0;
+        a.origin.repo = String::new();
+        a.thread = vec![
+            crate::agents::Turn {
+                role: "user".into(),
+                text: "please fix the build".into(),
+            },
+            crate::agents::Turn {
+                role: "assistant".into(),
+                text: "It fails on lint.\n\nShould I fix it or skip it?".into(),
+            },
+        ];
+        a.id = "codex:zz".into();
+        app.agents.push(a);
+        app.pane = Pane::Agents;
+        app.select_agent("codex:zz".into());
+        let out = render(&mut app, 200, 40);
+        assert!(out.contains("started outside pane"), "{out}");
+        assert!(out.contains("please fix the build"));
+        assert!(out.contains("Should I fix it or skip it?"));
+        assert!(out.contains("you") && out.contains("codex"));
+    }
+
+    #[tokio::test]
+    async fn linear_issues_show_their_identifier_and_team_group_beside_github_issues() {
+        let mut app = app_with_items();
+        let mut l = sample(1, "SCA", Ci::None);
+        l.kind = Kind::Issue;
+        l.id = "lin1".into();
+        l.title = "Plan the quota rollout".into();
+        l.repo = "SCA".into();
+        l.repo_full = String::new();
+        l.source = crate::gh::Source::Linear;
+        l.ident = "SCA-2101".into();
+        l.mine = true;
+        app.issues = vec![l];
+        app.issue_view = crate::triage::View::Team;
+        app.set_pane(Pane::Issues);
+        let out = render(&mut app, 100, 14);
+        assert!(out.contains("SCA · Linear"), "{out}");
+        assert!(
+            out.contains("SCA-2101") && out.contains("Plan the quota rollout"),
+            "{out}"
+        );
+        assert!(!out.contains("#1  "), "no GitHub-style number");
+        app.open_goto();
+        let out = render(&mut app, 120, 24);
+        assert!(out.contains("SCA-2101"), "go-to names it by identifier too");
+    }
+
+    #[tokio::test]
+    async fn the_focus_is_named_in_the_header_and_counts_show_what_is_hidden() {
+        let mut app = demo_app();
+        render(&mut app, 235, 40);
+        app.set_pane(Pane::Agents);
+        app.toggle_focus();
+        let out = render(&mut app, 235, 40);
+        assert!(out.contains("focus: claude"), "{out}");
+        assert!(out.contains("z or esc shows everything"));
+        assert!(out.contains("Agents 1/8"), "{out}");
+        assert!(out.contains("PRs 1/16"), "{out}");
+        assert!(out.contains("Issues 1/12"), "its Linear issue");
+        app.toggle_focus();
+        let out = render(&mut app, 235, 40);
+        assert!(!out.contains("focus:") && out.contains("PRs 16"));
+    }
+
+    #[tokio::test]
+    async fn a_focus_with_nothing_linked_in_a_column_says_so() {
+        let mut app = app_with_items();
+        let mut a = agent_for("alone", State::Done);
+        a.origin.item_id = "unlisted".into();
+        a.origin.url = "https://github.com/o/none/pull/1".into();
+        app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        app.toggle_focus();
+        let out = render(&mut app, 200, 20);
+        assert!(out.contains("nothing linked"), "{out}");
+        assert!(out.contains("PRs 0/3"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn help_lists_the_agent_keys() {
         let mut app = app_with_items();
         app.mode = Mode::Help;
-        let out = render(&mut app, 100, 30);
-        assert!(!out.contains("list Claude runs"));
+        let out = render(&mut app, 120, 40);
+        for k in [
+            "new agent",
+            "next agent that needs input",
+            "talk: message the agent",
+        ] {
+            assert!(out.contains(k), "{k}");
+        }
     }
 
     #[tokio::test]
@@ -1350,13 +2285,17 @@ mod tests {
             issues: vec![],
             rate_remaining: None,
         })));
-        let out = render(&mut app, 100, 14);
+        let out = render(&mut app, 200, 14);
         assert!(out.contains("├─"), "{out}");
         assert!(out.contains("│ └─"), "{out}");
         assert!(out.contains("└─"), "{out}");
         let line = |n: &str| out.lines().find(|l| l.contains(n)).unwrap().to_string();
-        let col = |l: &str, needle: &str| l.find(needle).unwrap();
-        let (l1, l2, l3) = (line("#1 "), line("#2 "), line("#3 "));
+        let col = |l: &str, needle: &str| l[..l.find(needle).unwrap()].chars().count();
+        let (l1, l2, l3) = (
+            line("feature number 1"),
+            line("feature number 2"),
+            line("feature number 3"),
+        );
         assert!(col(&l1, "#1") < col(&l2, "#2"));
         assert!(col(&l2, "#2") < col(&l3, "#3"));
     }
@@ -1495,14 +2434,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prompt_line_keeps_its_hint_at_any_width() {
+    async fn the_prompt_editor_keeps_its_hint_at_any_width() {
         for width in [60u16, 90, 130] {
             let mut app = app_with_items();
-            app.mode = Mode::Claude;
-            app.input = "word ".repeat(80);
-            let out = render(&mut app, width, 12);
-            let last = out.lines().last().unwrap();
-            assert!(last.contains("esc cancel"), "{width}: {last}");
+            app.edit_agent_prompt("word ".repeat(80));
+            let out = render(&mut app, width, 14);
+            assert!(
+                out.contains("esc cancel") || out.contains("enter run"),
+                "{width}: {out}"
+            );
         }
     }
 
@@ -1520,6 +2460,15 @@ mod tests {
             rate_remaining: Some(4000),
         })));
         app
+    }
+
+    #[test]
+    fn ages_switch_to_days_after_two_days() {
+        assert_eq!(short_age(30), "30s");
+        assert_eq!(short_age(600), "10m");
+        assert_eq!(short_age(3600 * 47), "47h");
+        assert_eq!(short_age(3600 * 48), "2d");
+        assert_eq!(short_age(4108 * 3600), "171d");
     }
 
     #[test]
@@ -1595,7 +2544,7 @@ mod tests {
     async fn refresh_timing_is_hidden_while_typing() {
         let mut app = fetched_app();
         app.mode = Mode::Filter;
-        app.filter = "abc".into();
+        app.filters[1] = "abc".into();
         let line = footer(&mut app, 130);
         assert!(!line.contains("↻") && !line.contains("next in"), "{line}");
     }
@@ -1604,7 +2553,7 @@ mod tests {
     fn hints_are_dropped_least_important_first() {
         let pairs = [
             ("↑↓", "move"),
-            ("enter", "open"),
+            ("←→", "pane"),
             ("o", "browser"),
             ("/", "filter"),
             ("?", "help"),
@@ -1612,7 +2561,7 @@ mod tests {
         let all = fit_hints(&pairs, 200);
         assert_eq!(all, pairs.to_vec());
         let some = fit_hints(&pairs, 25);
-        assert!(some.contains(&("?", "help")) && some.contains(&("enter", "open")));
+        assert!(some.contains(&("?", "help")) && some.contains(&("←→", "pane")));
         assert!(!some.contains(&("o", "browser")));
         assert!(fit_hints(&pairs, 3).is_empty());
     }
@@ -1663,7 +2612,7 @@ mod tests {
         let mut app = app_with_detail(&sample_diff(2));
         app.prs[0].base = "dead-branch".into();
         app.prs[0].head = "feature".into();
-        let out = render(&mut app, 130, 40);
+        let out = render(&mut app, 220, 40);
         assert!(out.contains("MERGE BLOCKED"), "{out}");
         assert!(out.contains("can't merge into `dead-branch`"));
         assert!(out.contains("retarget to main first"));
@@ -1768,7 +2717,7 @@ mod tests {
             issues: vec![issue_with(3)],
             rate_remaining: None,
         })));
-        app.tab = Tab::Issues;
+        app.set_pane(Pane::Issues);
         let out = render(&mut app, 100, 12);
         assert!(out.contains("✎ 3"), "{out}");
     }

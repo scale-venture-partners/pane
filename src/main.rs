@@ -1,20 +1,30 @@
 #![forbid(unsafe_code)]
 
+mod agents;
 mod app;
-mod claude;
 mod cli;
 mod config;
 mod demo;
 mod detail;
 mod diff;
 mod gh;
+mod http;
+mod judge;
+mod judgments;
+mod linear;
 mod markdown;
+mod runner;
+mod sessions;
 mod stack;
+mod textarea;
+mod triage;
 mod ui;
 
 use anyhow::Result;
 use app::{App, Msg};
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use std::io::stdout;
@@ -106,6 +116,12 @@ async fn main() -> Result<()> {
                 if list_tx.send(Msg::List(r)).is_err() {
                     break;
                 }
+                if let Some(linear) = &list_cfg.linear {
+                    let r = linear::fetch(linear).await.map_err(|e| format!("{e:#}"));
+                    if list_tx.send(Msg::Linear(r)).is_err() {
+                        break;
+                    }
+                }
             }
         });
 
@@ -116,21 +132,52 @@ async fn main() -> Result<()> {
         });
     }
 
+    let sessions_refresh = Arc::new(Notify::new());
+    if !demo && cfg.import_sessions {
+        let (import_tx, import_cfg, import_wake) =
+            (tx.clone(), cfg.clone(), sessions_refresh.clone());
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(45));
+            loop {
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = import_wake.notified() => tokio::time::sleep(Duration::from_secs(3)).await,
+                }
+                let c = import_cfg.clone();
+                let Ok((list, errors)) =
+                    tokio::task::spawn_blocking(move || sessions::import(&c)).await
+                else {
+                    continue;
+                };
+                if import_tx.send(Msg::Sessions(list, errors)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     let mut app = App::new(cfg, tx, refresh);
+    app.sessions_refresh = sessions_refresh;
     if demo {
         app.load_demo();
+    } else {
+        app.load_agents();
+        app.load_layout();
+        app.enable_judge()?;
+        app.load_renames()?;
+        app.refresh_titles();
     }
     let mut terminal = ratatui::init();
     let panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(stdout(), DisableMouseCapture);
+        let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
         panic_hook(info);
     }));
-    execute!(stdout(), EnableMouseCapture)?;
+    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste)?;
 
     let result = run(&mut terminal, &mut app, &mut rx).await;
 
-    execute!(stdout(), DisableMouseCapture)?;
+    execute!(stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     ratatui::restore();
     result
 }

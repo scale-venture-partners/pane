@@ -131,6 +131,11 @@ mod tests {
             comments: 0,
             default_branch: "main".into(),
             rabbit: None,
+            closes: vec![],
+            source: crate::gh::Source::Github,
+            ident: String::new(),
+            mine: false,
+            triage: Default::default(),
         }
     }
 

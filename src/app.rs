@@ -1,6 +1,17 @@
-use crate::claude;
+mod dispatch;
+mod facets;
+mod inference;
+mod judging;
+pub mod nav;
+mod titles;
+
+pub use dispatch::Target;
+pub use nav::{Links, ListPane};
+
+use crate::agents::Agent;
 use crate::config::Config;
 use crate::gh::{self, ActionReq, Detail, Item, Op, Snapshot};
+use crate::runner;
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -42,7 +53,26 @@ pub enum Msg {
     RepoList(String, Result<Snapshot, String>),
     /// Re-fetch one item's details (checks, reviews, diff) if it is on screen.
     RefreshDetail(String),
-    ClaudeDone(String, Result<claude::Outcome, String>),
+    /// An agent's process started.
+    AgentStarted(String, u32),
+    AgentDone(String, Result<runner::Outcome, String>),
+    /// A run that outlived pane has ended.
+    AgentGone(String),
+    /// A fresh read of the sessions started outside pane, and what could not be read.
+    Sessions(Vec<Agent>, Vec<String>),
+    /// A fresh read of the Linear issues.
+    Linear(Result<Vec<Item>, String>),
+    /// A model judgment finished.
+    Judged(crate::judgments::Done),
+}
+
+/// Which of the three columns has the keyboard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pane {
+    Issues,
+    Agents,
+    Prs,
+    Detail,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,8 +86,14 @@ pub enum Mode {
     Filter,
     Comment,
     Confirm(Op),
-    /// Editing the prompt for the Claude action.
-    Claude,
+    /// The prompt editor for a new agent run, or for an answer to one.
+    Compose(Box<dispatch::Compose>),
+    /// Confirming a stop of the agent with this id.
+    StopAgent(String),
+    /// The go-to search across issues, agents and PRs.
+    Goto(Box<nav::Goto>),
+    /// Typing a new name for the agent with this id.
+    Rename(String),
     Help,
 }
 
@@ -74,26 +110,6 @@ pub struct Acted {
 
 /// How long a locally known merge or close is trusted over GitHub's search index.
 const CLOSED_TRUST: Duration = Duration::from_secs(120);
-
-pub enum RunState {
-    Running,
-    Done(i32),
-    Failed(String),
-}
-
-/// The Claude run for one PR. A PR has at most one at a time; a new run replaces the old result.
-pub struct ClaudeRun {
-    pub repo: String,
-    pub repo_full: String,
-    pub number: u64,
-    pub prompt: String,
-    pub started: Instant,
-    pub finished: Option<Instant>,
-    pub state: RunState,
-    pub log: std::path::PathBuf,
-    pub kept_worktree: Option<std::path::PathBuf>,
-    pub summary: Option<String>,
-}
 
 pub struct Status {
     pub text: String,
@@ -112,9 +128,20 @@ pub struct App {
     pub prs: Vec<Item>,
     pub issues: Vec<Item>,
     pub tab: Tab,
+    /// The PR or issue the details and actions refer to.
     pub selected: Option<String>,
-    pub list_state: ListState,
-    pub row_ids: Vec<Option<String>>,
+    /// Each item column's own selection, by item id; `lists` is indexed issues, PRs.
+    pub sel_issue: Option<String>,
+    pub sel_pr: Option<String>,
+    pub lists: [ListPane; 2],
+    /// The list column last focused; the details follow it while they have focus.
+    pub last_list: Pane,
+    /// The details show the selected agent, not an item.
+    pub show_agent: bool,
+    /// Rows in each column linked to what is selected.
+    pub links: Links,
+    /// Whether each column (issues, agents, PRs) shows a selection linked to the subject.
+    pub aligned: [bool; 3],
     pub detail_open: bool,
     pub detail_scroll: u16,
     pub details: HashMap<String, Detail>,
@@ -128,8 +155,51 @@ pub struct App {
     pub file_rows: Vec<u16>,
     /// The selected item after it left the open list; kept on screen until you move off it.
     pub ghost: Option<Item>,
-    /// Keyed by item id.
-    pub runs: HashMap<String, ClaudeRun>,
+    pub agents: Vec<Agent>,
+    pub pane: Pane,
+    /// Filters of the issue and PR columns, and of the agents column.
+    pub filters: [String; 2],
+    pub agent_filter: String,
+    /// While set, every column shows only the chain around one issue, agent or PR.
+    pub focus: Option<nav::Focus>,
+    /// Wakes the session importer, e.g. after a message was sent to a session.
+    pub sessions_refresh: Arc<Notify>,
+    /// The last prompt that was cancelled with text in it, offered again next time.
+    pub draft: Option<String>,
+    pub compose_chips: Vec<(Rect, usize)>,
+    /// Imported sessions the user dismissed, by id.
+    dismissed: HashSet<String>,
+    import_error: Option<String>,
+    linear_error: Option<String>,
+    judging: Option<judging::Judging>,
+    /// Sessions a model matched to a PR or issue, by agent id.
+    inferred: HashMap<String, inference::Inferred>,
+    /// Model-judged kind of each issue, by item id.
+    facets: HashMap<String, &'static str>,
+    /// How the issues column groups and orders its rows.
+    pub issue_view: crate::triage::View,
+    /// Group keys folded shut, for the issues and PRs columns.
+    folded: [HashSet<String>; 2],
+    /// Items that have a link, or an agent waiting on them; see `recompute_linked`.
+    linked_ids: HashSet<String>,
+    waiting_ids: HashSet<String>,
+    /// Names the user typed for agents, by agent id.
+    renames: std::collections::BTreeMap<String, String>,
+    /// Column widths in percent: issues, agents, PRs, details.
+    pub weights: [u16; 4],
+    pub detail_area: Rect,
+    pub body_area: Rect,
+    /// The borders between columns, for dragging.
+    pub divs: [Rect; 3],
+    drag: Option<usize>,
+    pub agent_sel: Option<String>,
+    pub agent_state: ListState,
+    pub agent_row_ids: Vec<Option<String>>,
+    pub agent_area: Rect,
+    /// All four columns fit; on a narrow terminal only the focused one and the details are shown.
+    pub all_columns: bool,
+    /// Save agent records to disk; off in tests and demo mode.
+    pub persist_agents: bool,
     pub fresh: HashSet<String>,
     seen: HashMap<String, chrono::DateTime<chrono::Utc>>,
     pub last_ok: Option<Instant>,
@@ -146,20 +216,17 @@ pub struct App {
     pub status: Option<Status>,
     pub mode: Mode,
     pub input: String,
-    pub filter: String,
     pub mine: bool,
     pub quit: bool,
-    pub wide: bool,
-    pub list_area: Rect,
-    pub tab_areas: [Rect; 2],
     tx: UnboundedSender<Msg>,
     refresh: Arc<Notify>,
 }
 
 pub fn group_order(items: &[Item]) -> Vec<usize> {
+    let groups: Vec<String> = items.iter().map(Item::group).collect();
     let mut latest: HashMap<&str, chrono::DateTime<chrono::Utc>> = HashMap::new();
-    for i in items {
-        let e = latest.entry(i.repo_full.as_str()).or_insert(i.updated_at);
+    for (i, g) in items.iter().zip(&groups) {
+        let e = latest.entry(g.as_str()).or_insert(i.updated_at);
         if i.updated_at > *e {
             *e = i.updated_at;
         }
@@ -167,9 +234,9 @@ pub fn group_order(items: &[Item]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..items.len()).collect();
     idx.sort_by(|&a, &b| {
         let (x, y) = (&items[a], &items[b]);
-        latest[y.repo_full.as_str()]
-            .cmp(&latest[x.repo_full.as_str()])
-            .then_with(|| x.repo_full.cmp(&y.repo_full))
+        latest[groups[b].as_str()]
+            .cmp(&latest[groups[a].as_str()])
+            .then_with(|| groups[a].cmp(&groups[b]))
             .then_with(|| y.updated_at.cmp(&x.updated_at))
     });
     idx
@@ -188,9 +255,14 @@ impl App {
             issues: vec![],
             tab: Tab::Prs,
             selected: None,
-            list_state: ListState::default(),
-            row_ids: vec![],
-            detail_open: false,
+            sel_issue: None,
+            sel_pr: None,
+            lists: [ListPane::default(), ListPane::default()],
+            last_list: Pane::Prs,
+            show_agent: false,
+            links: Links::default(),
+            aligned: [false; 3],
+            detail_open: true,
             detail_scroll: 0,
             details: HashMap::new(),
             detail_err: HashMap::new(),
@@ -202,7 +274,36 @@ impl App {
             diff_row: 0,
             file_rows: vec![],
             ghost: None,
-            runs: HashMap::new(),
+            agents: vec![],
+            pane: Pane::Prs,
+            filters: [String::new(), String::new()],
+            agent_filter: String::new(),
+            focus: None,
+            sessions_refresh: Arc::new(Notify::new()),
+            draft: None,
+            compose_chips: vec![],
+            dismissed: HashSet::new(),
+            import_error: None,
+            linear_error: None,
+            judging: None,
+            inferred: HashMap::new(),
+            facets: HashMap::new(),
+            issue_view: crate::triage::View::default(),
+            folded: [HashSet::new(), HashSet::new()],
+            linked_ids: HashSet::new(),
+            waiting_ids: HashSet::new(),
+            renames: std::collections::BTreeMap::new(),
+            weights: [20, 22, 24, 34],
+            detail_area: Rect::default(),
+            body_area: Rect::default(),
+            divs: [Rect::default(); 3],
+            drag: None,
+            agent_sel: None,
+            agent_state: ListState::default(),
+            agent_row_ids: vec![],
+            agent_area: Rect::default(),
+            all_columns: false,
+            persist_agents: false,
             fresh: HashSet::new(),
             seen: HashMap::new(),
             last_ok: None,
@@ -215,12 +316,8 @@ impl App {
             status: None,
             mode: Mode::Normal,
             input: String::new(),
-            filter: String::new(),
             mine: false,
             quit: false,
-            wide: true,
-            list_area: Rect::default(),
-            tab_areas: [Rect::default(); 2],
             tx,
             refresh,
         }
@@ -230,36 +327,46 @@ impl App {
         let snap = crate::demo::snapshot();
         let mut details = crate::demo::details(&snap);
         let diffs = crate::demo::diffs(&snap, &mut details);
-        let snap_for_runs = crate::gh::Snapshot {
-            prs: snap.prs.clone(),
-            issues: vec![],
-            rate_remaining: None,
-        };
         self.demo = true;
         self.viewer = Some("mira-k".into());
         self.rate = snap.rate_remaining;
+        self.agents = crate::demo::agents(&snap.prs, &snap.issues);
         self.prs = snap.prs;
         self.issues = snap.issues;
-        self.runs = crate::demo::runs(&snap_for_runs);
         self.details = details;
         let now = Instant::now();
         self.diffs = diffs.into_iter().map(|(k, v)| (k, (now, v))).collect();
         self.last_ok = Some(now);
         self.loading = false;
+        self.recompute_linked();
+        self.demo_guess();
         self.ensure_selection();
     }
 
-    pub fn running_count(&self) -> usize {
-        self.runs
-            .values()
-            .filter(|r| matches!(r.state, RunState::Running))
-            .count()
+    /// Gives the first session with no certain link a generated title and an inferred PR in its
+    /// repo, so the demo shows what `[judge]` adds.
+    fn demo_guess(&mut self) {
+        let unlinked = self.agents.iter().find(|a| {
+            let l = self.certain_links_of_agent(a);
+            l.prs.is_empty() && l.issues.is_empty()
+        });
+        let Some(a) = unlinked else {
+            return;
+        };
+        let pr = self
+            .prs
+            .iter()
+            .find(|p| p.gone.is_none() && p.repo_full == a.origin.repo_full);
+        if let Some(p) = pr {
+            let id = a.id.clone();
+            let item_id = p.id.clone();
+            self.inferred
+                .insert(id, inference::Inferred { item_id, p: 0.82 });
+        }
     }
 
-    pub fn is_busy(&self, item_id: &str) -> bool {
-        self.runs
-            .get(item_id)
-            .is_some_and(|r| matches!(r.state, RunState::Running))
+    pub fn running_count(&self) -> usize {
+        self.agents.iter().filter(|a| a.is_running()).count()
     }
 
     /// Why `item` must not be merged yet, or `None` if it may be. A PR into the default branch
@@ -287,96 +394,6 @@ impl App {
             || self.cfg.allows_merge_into(&item.base)
     }
 
-    /// Opens the prompt editor prefilled with `prompt`; Enter then runs it on the selected PR.
-    fn edit_claude_prompt(&mut self, prompt: String) {
-        if self.ghost_selected() {
-            self.set_status("no longer open: nothing to do", true);
-        } else if self.selected.is_some() {
-            self.input = prompt;
-            self.mode = Mode::Claude;
-        }
-    }
-
-    fn start_claude(&mut self, task: String) {
-        if self.demo {
-            self.set_status("demo mode: Claude is disabled", true);
-            return;
-        }
-        let Some(item) = self.selected_item() else {
-            return;
-        };
-        if self.is_busy(&item.id) {
-            self.set_status("claude is already running on this PR", true);
-            return;
-        }
-        let log = claude::log_path(&item);
-        self.runs.insert(
-            item.id.clone(),
-            ClaudeRun {
-                repo: item.repo.clone(),
-                repo_full: item.repo_full.clone(),
-                number: item.number,
-                prompt: task.clone(),
-                started: Instant::now(),
-                finished: None,
-                state: RunState::Running,
-                log: log.clone(),
-                kept_worktree: None,
-                summary: None,
-            },
-        );
-        self.open_detail();
-        let (tx, cfg, id) = (self.tx.clone(), self.cfg.clone(), item.id.clone());
-        tokio::spawn(async move {
-            let r = claude::run(cfg, item, task, log)
-                .await
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(Msg::ClaudeDone(id, r));
-        });
-    }
-
-    fn on_claude_done(&mut self, item_id: String, result: Result<claude::Outcome, String>) {
-        let Some(run) = self.runs.get_mut(&item_id) else {
-            return;
-        };
-        run.finished = Some(Instant::now());
-        let what = format!("{}#{}", run.repo, run.number);
-        let repo_full = run.repo_full.clone();
-        let ran = result.is_ok();
-        match result {
-            Ok(out) => {
-                run.state = RunState::Done(out.code);
-                run.kept_worktree = out.kept_worktree.clone();
-                run.summary = out.summary.clone();
-                let head = out
-                    .summary
-                    .as_deref()
-                    .and_then(|s| s.lines().next())
-                    .map(|l| format!(": {}", crate::ui::truncate(l, 110)))
-                    .unwrap_or_default();
-                if out.code == 0 {
-                    self.set_status(format!("claude done on {what}{head}"), false);
-                } else {
-                    let code = out.code;
-                    self.set_status(format!("claude exited {code} on {what}{head}"), true);
-                }
-            }
-            Err(e) => {
-                run.state = RunState::Failed(e.clone());
-                self.set_status(format!("claude could not run on {what}: {e}"), true);
-            }
-        }
-        // Even a failed or partial run may have pushed, and a push restarts CI: show the new
-        // checks soon instead of the old, passing ones.
-        if ran {
-            self.mark_stale(Some(&item_id));
-            if self.selected.as_deref() == Some(item_id.as_str()) {
-                self.ensure_detail();
-            }
-            self.schedule_refreshes(repo_full, item_id, CLAUDE_REFRESH_AT);
-        }
-    }
-
     /// Time until the next scheduled refresh; `None` when none is scheduled (demo mode, or the
     /// first fetch has not started).
     pub fn next_refresh_in(&self) -> Option<Duration> {
@@ -390,97 +407,6 @@ impl App {
     pub fn spinner(&self) -> &'static str {
         const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         FRAMES[self.frame % FRAMES.len()]
-    }
-
-    pub fn items(&self) -> &[Item] {
-        match self.tab {
-            Tab::Prs => &self.prs,
-            Tab::Issues => &self.issues,
-        }
-    }
-
-    pub fn matches(&self, i: &Item) -> bool {
-        if self.mine && self.viewer.as_deref() != Some(i.author.as_str()) {
-            return false;
-        }
-        if self.filter.is_empty() {
-            return true;
-        }
-        let labels: Vec<&str> = i.labels.iter().map(|l| l.name.as_str()).collect();
-        let hay = format!(
-            "{} {} {} #{} {}",
-            i.title,
-            i.repo_full,
-            i.author,
-            i.number,
-            labels.join(" ")
-        )
-        .to_lowercase();
-        self.filter
-            .to_lowercase()
-            .split_whitespace()
-            .all(|w| hay.contains(w))
-    }
-
-    /// Visible items of the current tab in display order, with stacked PRs nested under their
-    /// base PR. A PR whose base PR is hidden by a filter is shown at the top level.
-    pub fn visible_rows(&self) -> Vec<(&Item, String)> {
-        let items = self.items();
-        let shown: Vec<&Item> = group_order(items)
-            .into_iter()
-            .map(|i| &items[i])
-            .filter(|i| self.matches(i))
-            .collect();
-        crate::stack::arrange(&shown)
-            .into_iter()
-            .map(|p| (shown[p.index], p.prefix))
-            .collect()
-    }
-
-    pub fn visible(&self) -> Vec<&Item> {
-        self.visible_rows().into_iter().map(|(i, _)| i).collect()
-    }
-
-    pub fn selected_item(&self) -> Option<Item> {
-        let id = self.selected.as_ref()?;
-        self.visible().into_iter().find(|i| &i.id == id).cloned()
-    }
-
-    fn select(&mut self, id: Option<String>) {
-        self.drop_ghost_unless(id.as_deref());
-        if let Some(id) = &id {
-            self.fresh.remove(id);
-        }
-        self.selected = id;
-        self.detail_scroll = 0;
-        self.ensure_detail();
-    }
-
-    fn move_selection(&mut self, delta: isize) {
-        let ids: Vec<String> = self.visible().iter().map(|i| i.id.clone()).collect();
-        if ids.is_empty() {
-            self.selected = None;
-            return;
-        }
-        let cur = self
-            .selected
-            .as_ref()
-            .and_then(|s| ids.iter().position(|i| i == s));
-        let next = match cur {
-            Some(c) => (c as isize + delta).clamp(0, ids.len() as isize - 1) as usize,
-            None => 0,
-        };
-        self.select(Some(ids[next].clone()));
-    }
-
-    pub fn ensure_selection(&mut self) {
-        let ids: Vec<String> = self.visible().iter().map(|i| i.id.clone()).collect();
-        let valid = self.selected.as_ref().is_some_and(|s| ids.contains(s));
-        if !valid {
-            self.selected = ids.first().cloned();
-            self.drop_ghost_unless(self.selected.clone().as_deref());
-            self.ensure_detail();
-        }
     }
 
     pub fn ghost_selected(&self) -> bool {
@@ -527,8 +453,17 @@ impl App {
             return;
         }
         let (tx, item) = (self.tx.clone(), item.clone());
+        let linear = self
+            .cfg
+            .linear
+            .clone()
+            .filter(|_| item.source == gh::Source::Linear);
         tokio::spawn(async move {
-            let r = gh::fetch_detail(&item).await.map_err(|e| format!("{e:#}"));
+            let r = match &linear {
+                Some(cfg) => crate::linear::fetch_detail(cfg, &item).await,
+                None => gh::fetch_detail(&item).await,
+            }
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Detail(item.id, r));
         });
     }
@@ -595,22 +530,95 @@ impl App {
         });
     }
 
-    fn switch_tab(&mut self, tab: Tab) {
-        if self.tab != tab {
-            self.drop_ghost_unless(None);
-            self.tab = tab;
-            self.selected = None;
-            self.detail_open = false;
-            self.ensure_selection();
+    /// Grows or shrinks the focused column by taking from, or giving to, its right neighbour
+    /// (the details give to the PR column).
+    fn resize(&mut self, grow: bool) {
+        let i = self.pane.index();
+        let partner = if i < 3 { i + 1 } else { 2 };
+        self.shift_weight(i, partner, if grow { 3 } else { -3 });
+        self.save_layout();
+    }
+
+    /// Moves `by` percent of width from column `to` to column `from`, keeping both usable.
+    fn shift_weight(&mut self, from: usize, to: usize, by: i32) {
+        const MIN: i32 = 8;
+        let (a, b) = (i32::from(self.weights[from]), i32::from(self.weights[to]));
+        let a2 = (a + by).clamp(MIN, a + b - MIN);
+        self.weights[from] = a2 as u16;
+        self.weights[to] = (a + b - a2) as u16;
+    }
+
+    fn layout_file() -> std::path::PathBuf {
+        runner::state_dir().join("layout.json")
+    }
+
+    pub fn load_layout(&mut self) {
+        let Ok(text) = std::fs::read_to_string(Self::layout_file()) else {
+            return;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return;
+        };
+        if let Some(view) = v["view"].as_str().and_then(crate::triage::View::from_name) {
+            self.issue_view = view;
+        }
+        let Some(w) = v["weights"].as_array() else {
+            return;
+        };
+        let w: Vec<u64> = w.iter().filter_map(serde_json::Value::as_u64).collect();
+        if w.len() == 4 && w.iter().sum::<u64>() == 100 && w.iter().all(|x| *x >= 8) {
+            self.weights = [w[0] as u16, w[1] as u16, w[2] as u16, w[3] as u16];
+        }
+    }
+
+    fn save_layout(&self) {
+        if !self.persist_agents {
+            return;
+        }
+        let v = serde_json::json!({ "weights": self.weights, "view": self.issue_view.name() });
+        let file = Self::layout_file();
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, v.to_string());
+    }
+
+    /// Issue references in a PR's description count as links to those issues.
+    fn add_body_refs(&mut self, id: &str, body: &str) {
+        let Some(pr) = self
+            .prs
+            .iter_mut()
+            .find(|p| p.id == id && p.kind == gh::Kind::Pr)
+        else {
+            return;
+        };
+        let refs = gh::extract_refs(body, &pr.repo_full)
+            .into_iter()
+            .chain(gh::linear_idents(body));
+        for r in refs {
+            if !pr.closes.contains(&r) {
+                pr.closes.push(r);
+            }
         }
     }
 
     /// Returns whether the screen needs redrawing.
     pub fn update(&mut self, msg: Msg) -> bool {
         let tick = matches!(msg, Msg::Tick);
+        let relinks = !matches!(
+            msg,
+            Msg::Term(_)
+                | Msg::Tick
+                | Msg::Loading
+                | Msg::Progress(..)
+                | Msg::Viewer(_)
+                | Msg::Detail(..)
+                | Msg::Diff(..)
+        );
         match msg {
             Msg::Term(Event::Key(k)) if k.kind == KeyEventKind::Press => self.on_key(k),
             Msg::Term(Event::Mouse(m)) => self.on_mouse(m),
+            Msg::Term(Event::Paste(text)) => self.on_paste(text),
             Msg::Term(_) | Msg::Tick => {
                 self.frame = self.frame.wrapping_add(1);
                 if self
@@ -635,6 +643,7 @@ impl App {
                 match r {
                     Ok(d) => {
                         self.detail_err.remove(&id);
+                        self.add_body_refs(&id, &d.body);
                         self.label_ghost(&id, &d.state);
                         self.details.insert(id, d);
                     }
@@ -690,10 +699,24 @@ impl App {
                     }
                 }
                 self.ensure_detail();
-                self.schedule_refreshes(acted.repo_full, acted.item_id, ACTION_REFRESH_AT);
+                if acted.repo_full.is_empty() {
+                    self.refresh.notify_one();
+                } else {
+                    self.schedule_refreshes(acted.repo_full, acted.item_id, ACTION_REFRESH_AT);
+                }
             }
             Msg::ActionDone(_, Err(e)) => self.set_status(e, true),
-            Msg::ClaudeDone(id, r) => self.on_claude_done(id, r),
+            Msg::AgentStarted(id, pid) => self.on_agent_started(id, pid),
+            Msg::AgentDone(id, r) => self.on_agent_done(id, r),
+            Msg::AgentGone(id) => self.on_agent_gone(id),
+            Msg::Sessions(list, errors) => self.on_sessions(list, errors),
+            Msg::Linear(r) => self.on_linear(r),
+            Msg::Judged(d) => self.on_judged(d),
+        }
+        if relinks {
+            self.recompute_linked();
+            self.refresh_inferred();
+            self.refresh_facets();
         }
         !tick || self.tick_needs_redraw()
     }
@@ -790,12 +813,19 @@ impl App {
             .collect();
         match only_repo {
             None => {
+                let linear: Vec<Item> = self
+                    .issues
+                    .iter()
+                    .filter(|i| i.source == gh::Source::Linear)
+                    .cloned()
+                    .collect();
                 self.prs = snap.prs;
                 self.issues = snap.issues;
+                self.issues.extend(linear);
             }
             Some(repo) => {
                 for (list, new) in [(&mut self.prs, snap.prs), (&mut self.issues, snap.issues)] {
-                    list.retain(|i| i.repo_full != repo);
+                    list.retain(|i| i.source == gh::Source::Linear || i.repo_full != repo);
                     list.extend(new);
                 }
             }
@@ -873,6 +903,10 @@ impl App {
     }
 
     fn on_mouse(&mut self, m: MouseEvent) {
+        if matches!(self.mode, Mode::Compose(_)) {
+            self.on_mouse_compose(m);
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
@@ -881,22 +915,11 @@ impl App {
             y: m.row,
         };
         match m.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(url) = self.check_url_at(pos) {
-                    self.open_link(&url);
-                } else if self.tab_areas[0].contains(pos) {
-                    self.switch_tab(Tab::Prs);
-                } else if self.tab_areas[1].contains(pos) {
-                    self.switch_tab(Tab::Issues);
-                } else if self.list_area.contains(pos) && (self.wide || !self.detail_open) {
-                    let row = self.list_state.offset() + (pos.y - self.list_area.y) as usize;
-                    if let Some(Some(id)) = self.row_ids.get(row).cloned() {
-                        let again = self.selected.as_deref() == Some(id.as_str());
-                        self.select(Some(id));
-                        if self.wide || again {
-                            self.open_detail();
-                        }
-                    }
+            MouseEventKind::Down(MouseButton::Left) => self.on_click(pos),
+            MouseEventKind::Drag(MouseButton::Left) => self.on_drag(pos),
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.drag.take().is_some() {
+                    self.save_layout();
                 }
             }
             MouseEventKind::ScrollDown => self.scroll(pos, 3),
@@ -905,17 +928,68 @@ impl App {
         }
     }
 
+    fn on_click(&mut self, pos: Position) {
+        if self.all_columns {
+            if let Some(d) = self.divs.iter().position(|r| r.contains(pos)) {
+                self.drag = Some(d);
+                return;
+            }
+        }
+        if let Some(url) = self.check_url_at(pos) {
+            self.open_link(&url);
+        } else if self.agent_area.contains(pos) {
+            let row = self.agent_state.offset() + (pos.y - self.agent_area.y) as usize;
+            if let Some(Some(id)) = self.agent_row_ids.get(row).cloned() {
+                self.jump_to(Pane::Agents, &id);
+            }
+        } else if let Some(tab) = [Tab::Issues, Tab::Prs]
+            .into_iter()
+            .find(|t| self.lists[nav::tab_idx(*t)].area.contains(pos))
+        {
+            let l = &self.lists[nav::tab_idx(tab)];
+            let row = l.state.offset() + (pos.y - l.area.y) as usize;
+            if let Some(Some(id)) = l.row_ids.get(row).cloned() {
+                let pane = if tab == Tab::Issues {
+                    Pane::Issues
+                } else {
+                    Pane::Prs
+                };
+                self.jump_to(pane, &id);
+            }
+        } else if self.detail_area.contains(pos) {
+            self.set_pane(Pane::Detail);
+        }
+    }
+
+    fn on_drag(&mut self, pos: Position) {
+        let Some(d) = self.drag else {
+            return;
+        };
+        let total = i32::from(self.body_area.width.max(1));
+        let before: i32 = self.weights[..d].iter().map(|w| i32::from(*w)).sum();
+        let x = i32::from(pos.x.saturating_sub(self.body_area.x)) + 1;
+        let want = x * 100 / total - before;
+        let by = want - i32::from(self.weights[d]);
+        self.shift_weight(d, d + 1, by);
+    }
+
     fn scroll(&mut self, pos: Position, delta: i32) {
-        if self.detail_open && (!self.wide || !self.list_area.contains(pos)) {
+        let step = delta.signum() as isize;
+        if self.detail_area.contains(pos) {
             self.detail_scroll = (self.detail_scroll as i32 + delta).max(0) as u16;
-        } else {
-            self.move_selection(delta.signum() as isize);
+        } else if self.agent_area.contains(pos) {
+            self.move_agent_selection(step);
+        } else if self.lists[0].area.contains(pos) {
+            self.move_in(Tab::Issues, step);
+        } else if self.lists[1].area.contains(pos) {
+            self.move_in(Tab::Prs, step);
+        } else if !self.all_columns {
+            self.move_focused(step);
         }
     }
 
     fn open_detail(&mut self) {
         if self.selected.is_some() {
-            self.detail_open = true;
             self.detail_scroll = 0;
             self.ensure_detail();
         }
@@ -931,22 +1005,43 @@ impl App {
             Mode::Filter => self.on_key_filter(k),
             Mode::Comment => self.on_key_comment(k),
             Mode::Confirm(_) => self.on_key_confirm(k),
-            Mode::Claude => self.on_key_claude(k),
+            Mode::Compose(_) => self.on_key_compose(k),
+            Mode::StopAgent(_) => self.on_key_stop(k),
+            Mode::Goto(_) => self.on_key_goto(k),
+            Mode::Rename(_) => self.on_key_rename(k),
             Mode::Help => self.mode = Mode::Normal,
         }
     }
 
+    /// The filter of the focused column (of the list the details show, when they have focus).
+    pub fn active_filter(&self) -> &str {
+        match self.subject_pane() {
+            Pane::Issues => &self.filters[0],
+            Pane::Prs => &self.filters[1],
+            _ => &self.agent_filter,
+        }
+    }
+
+    fn active_filter_mut(&mut self) -> &mut String {
+        match self.subject_pane() {
+            Pane::Issues => &mut self.filters[0],
+            Pane::Prs => &mut self.filters[1],
+            _ => &mut self.agent_filter,
+        }
+    }
+
     fn on_key_filter(&mut self, k: KeyEvent) {
+        let f = self.active_filter_mut();
         match k.code {
             KeyCode::Enter => self.mode = Mode::Normal,
             KeyCode::Esc => {
-                self.filter.clear();
+                f.clear();
                 self.mode = Mode::Normal;
             }
             KeyCode::Backspace => {
-                self.filter.pop();
+                f.pop();
             }
-            KeyCode::Char(c) => self.filter.push(c),
+            KeyCode::Char(c) => f.push(c),
             _ => {}
         }
         self.ensure_selection();
@@ -973,19 +1068,17 @@ impl App {
         }
     }
 
-    fn on_key_claude(&mut self, k: KeyEvent) {
+    fn on_key_rename(&mut self, k: KeyEvent) {
+        let Mode::Rename(id) = &self.mode else {
+            return;
+        };
+        let id = id.clone();
         match k.code {
             KeyCode::Esc => {
                 self.input.clear();
                 self.mode = Mode::Normal;
             }
-            KeyCode::Enter => {
-                let task = std::mem::take(&mut self.input);
-                self.mode = Mode::Normal;
-                if !task.trim().is_empty() {
-                    self.start_claude(task);
-                }
-            }
+            KeyCode::Enter => self.finish_rename(id),
             KeyCode::Backspace => {
                 self.input.pop();
             }
@@ -1011,6 +1104,10 @@ impl App {
         let Some(item) = self.selected_item() else {
             return;
         };
+        if item.source == gh::Source::Linear {
+            self.run_linear(op, item);
+            return;
+        }
         let acted = Acted {
             repo_full: item.repo_full.clone(),
             item_id: item.id.clone(),
@@ -1038,12 +1135,55 @@ impl App {
             op,
             merge_guard,
         };
-        self.set_status(format!("running on {}#{}…", item.repo, item.number), false);
+        self.set_status(format!("running on {}…", item.short()), false);
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let r = gh::run_action(&req).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::ActionDone(acted, r));
         });
+    }
+
+    /// Comment on or close a Linear issue; GitHub's other actions do not apply to it.
+    fn run_linear(&mut self, op: Op, item: Item) {
+        let Some(cfg) = self.cfg.linear.clone() else {
+            return;
+        };
+        let ends_as = matches!(op, Op::Close).then_some("CLOSED");
+        let acted = Acted {
+            repo_full: String::new(),
+            item_id: item.id.clone(),
+            ends_as,
+            draft: None,
+        };
+        let tx = self.tx.clone();
+        self.set_status(format!("running on {}…", item.short()), false);
+        tokio::spawn(async move {
+            let r = match op {
+                Op::Comment(body) => crate::linear::comment(&cfg, &item, &body).await,
+                Op::Close => crate::linear::close(&cfg, &item).await,
+                _ => Err(anyhow::anyhow!("that action is for GitHub pull requests")),
+            }
+            .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::ActionDone(acted, r));
+        });
+    }
+
+    /// Replaces the Linear issues with a fresh read; GitHub's stay as they are.
+    fn on_linear(&mut self, r: Result<Vec<Item>, String>) {
+        match r {
+            Ok(items) => {
+                self.linear_error = None;
+                self.issues.retain(|i| i.source != gh::Source::Linear);
+                self.issues.extend(items);
+                self.ensure_selection();
+            }
+            Err(e) => {
+                if self.linear_error.as_ref() != Some(&e) {
+                    self.set_status(e.clone(), true);
+                }
+                self.linear_error = Some(e);
+            }
+        }
     }
 
     fn confirm(&mut self, op: Op) {
@@ -1058,7 +1198,7 @@ impl App {
 
     fn on_key_normal(&mut self, k: KeyEvent) {
         let is_pr = self.tab == Tab::Prs;
-        let page = (self.list_area.height as isize).max(4) - 2;
+        let page = (self.lists[nav::tab_idx(self.tab)].area.height as isize).max(4) - 2;
         // Commands are case-insensitive so Caps Lock or Shift never changes what a key does.
         let code = match k.code {
             KeyCode::Char(c) if c.is_ascii_alphabetic() => KeyCode::Char(c.to_ascii_lowercase()),
@@ -1067,38 +1207,44 @@ impl App {
         match code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.switch_tab(if is_pr { Tab::Issues } else { Tab::Prs })
-            }
-            KeyCode::Char('1') => self.switch_tab(Tab::Prs),
-            KeyCode::Char('2') => self.switch_tab(Tab::Issues),
-            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
-            KeyCode::Home => self.move_selection(isize::MIN / 2),
-            KeyCode::End => self.move_selection(isize::MAX / 2),
+            KeyCode::Tab => self.cycle_focus(true),
+            KeyCode::BackTab => self.cycle_focus(false),
+            KeyCode::Char('1') => self.set_pane(Pane::Issues),
+            KeyCode::Char('2') => self.set_pane(Pane::Agents),
+            KeyCode::Char('3') => self.set_pane(Pane::Prs),
+            KeyCode::Char('j') | KeyCode::Down => self.move_focused(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_focused(-1),
+            KeyCode::Home => self.move_focused(isize::MIN / 2),
+            KeyCode::End => self.move_focused(isize::MAX / 2),
             KeyCode::PageDown | KeyCode::Char(' ') => {
-                if self.detail_open {
+                if self.pane == Pane::Detail {
                     self.detail_scroll = self.detail_scroll.saturating_add(10);
                 } else {
-                    self.move_selection(page);
+                    self.move_focused(page);
                 }
             }
             KeyCode::PageUp | KeyCode::Char('b') => {
-                if self.detail_open {
+                if self.pane == Pane::Detail {
                     self.detail_scroll = self.detail_scroll.saturating_sub(10);
                 } else {
-                    self.move_selection(-page);
+                    self.move_focused(-page);
                 }
             }
-            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => self.open_detail(),
-            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
-                if self.detail_open {
-                    self.detail_open = false;
-                } else if !self.filter.is_empty() {
-                    self.filter.clear();
+            KeyCode::Enter => self.talk(),
+            KeyCode::Right | KeyCode::Char('l') => self.move_pane(1),
+            KeyCode::Left | KeyCode::Char('h') => self.move_pane(-1),
+            KeyCode::Esc => {
+                if !self.active_filter().is_empty() {
+                    self.active_filter_mut().clear();
                     self.ensure_selection();
+                } else if self.focus.is_some() {
+                    self.toggle_focus();
+                } else if self.pane == Pane::Detail {
+                    self.set_pane(self.last_list);
                 }
             }
+            KeyCode::Char('<') | KeyCode::Char(',') => self.resize(false),
+            KeyCode::Char('>') | KeyCode::Char('.') => self.resize(true),
             KeyCode::Char('u') | KeyCode::F(5) if !self.demo => {
                 self.loading = true;
                 self.refresh.notify_one();
@@ -1150,19 +1296,35 @@ impl App {
                     self.mode = Mode::Comment;
                 }
             }
-            KeyCode::Char('r') if is_pr => self.edit_claude_prompt(self.cfg.claude_prompt.clone()),
+            KeyCode::Char('r') if is_pr => self.edit_agent_prompt(self.cfg.claude_prompt.clone()),
             KeyCode::Char('t') if is_pr => {
                 let open = self
                     .selected_item()
                     .and_then(|i| i.rabbit)
                     .is_some_and(|r| r.unresolved > 0);
                 if open {
-                    self.edit_claude_prompt(self.cfg.coderabbit_prompt.clone());
+                    self.edit_agent_prompt(self.cfg.coderabbit_prompt.clone());
                 } else {
                     self.set_status("no unresolved CodeRabbit comments on this PR", true);
                 }
             }
+            KeyCode::Char('x') if self.pane == Pane::Agents => self.end_agent(),
             KeyCode::Char('x') => self.confirm(Op::Close),
+            KeyCode::Char('e') if self.pane == Pane::Agents => self.start_rename(),
+            KeyCode::Char('v') => self.cycle_view(),
+            KeyCode::Char('-') => self.fold_group(),
+            KeyCode::Char('=') => self.unfold_all(),
+            KeyCode::Char('g') => self.open_goto(),
+            KeyCode::Char('z') => self.toggle_focus(),
+            KeyCode::Char('p') => self.jump_pending(),
+            KeyCode::Char('s') => self.message_only(),
+            KeyCode::Char('n') => {
+                let prefill = match self.dispatch_item() {
+                    Some(i) if i.kind == gh::Kind::Issue => self.cfg.issue_prompt.clone(),
+                    _ => String::new(),
+                };
+                self.edit_agent_prompt(prefill);
+            }
             KeyCode::Char('a') if is_pr => self.confirm(Op::Approve),
             KeyCode::Char('m') if is_pr => {
                 let blocked = self
@@ -1185,6 +1347,38 @@ impl App {
                 self.confirm(op)
             }
             _ => {}
+        }
+    }
+
+    fn on_paste(&mut self, text: String) {
+        match &mut self.mode {
+            Mode::Compose(c) => c.area.insert_str(&text),
+            Mode::Filter => {
+                let t = text.replace(['\n', '\r'], " ");
+                self.active_filter_mut().push_str(&t);
+                self.ensure_selection();
+            }
+            Mode::Comment | Mode::Rename(_) => self.input.push_str(&text.replace('\r', "")),
+            _ => {}
+        }
+    }
+
+    /// Moves the selection in whichever pane has focus; in the details it scrolls.
+    fn move_focused(&mut self, delta: isize) {
+        match self.pane {
+            Pane::Issues => self.move_in(Tab::Issues, delta),
+            Pane::Prs => self.move_in(Tab::Prs, delta),
+            Pane::Agents => self.move_agent_selection(delta),
+            Pane::Detail => {
+                self.detail_scroll = if delta < -1000 {
+                    0
+                } else if delta > 1000 {
+                    u16::MAX
+                } else {
+                    (i32::from(self.detail_scroll) + delta as i32).clamp(0, i32::from(u16::MAX))
+                        as u16
+                };
+            }
         }
     }
 
@@ -1276,6 +1470,30 @@ fn copy(text: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::{Origin, State};
+
+    fn start(app: &mut App, input: &str) {
+        let (backend, task) = app.split_backend(input);
+        if task.is_empty() {
+            app.set_status("write a task for the agent", true);
+        } else {
+            app.start_agents(task, vec![backend]);
+        }
+    }
+
+    fn busy(app: &App, item_id: &str) -> bool {
+        app.agents
+            .iter()
+            .any(|a| a.is_running() && a.origin.item_id == item_id)
+    }
+
+    fn compose_text(app: &App) -> String {
+        match &app.mode {
+            Mode::Compose(c) => c.area.text(),
+            _ => panic!("the prompt editor is not open"),
+        }
+    }
+
     use crate::gh::{Ci, Kind};
     use chrono::{TimeZone, Utc};
 
@@ -1300,6 +1518,11 @@ mod tests {
             comments: 0,
             default_branch: "main".into(),
             rabbit: None,
+            closes: vec![],
+            source: crate::gh::Source::Github,
+            ident: String::new(),
+            mine: false,
+            triage: Default::default(),
         }
     }
 
@@ -1323,10 +1546,10 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(Config::default(), tx, Arc::new(Notify::new()));
         let i = item("tool", 12, 1);
-        app.filter = "tool title".into();
-        assert!(app.matches(&i));
-        app.filter = "tool nope".into();
-        assert!(!app.matches(&i));
+        app.filters[1] = "tool title".into();
+        assert!(app.matches(Tab::Prs, &i));
+        app.filters[1] = "tool nope".into();
+        assert!(!app.matches(Tab::Prs, &i));
     }
 
     #[test]
@@ -1338,10 +1561,10 @@ mod tests {
             name: "needs-review".into(),
             rgb: (0, 0, 0),
         }];
-        app.filter = "needs-review".into();
-        assert!(app.matches(&i));
-        app.filter = "blocked".into();
-        assert!(!app.matches(&i));
+        app.filters[1] = "needs-review".into();
+        assert!(app.matches(Tab::Prs, &i));
+        app.filters[1] = "blocked".into();
+        assert!(!app.matches(Tab::Prs, &i));
     }
 
     #[test]
@@ -1350,9 +1573,9 @@ mod tests {
         let mut app = App::new(Config::default(), tx, Arc::new(Notify::new()));
         let i = item("a", 1, 1);
         app.mine = true;
-        assert!(!app.matches(&i));
+        assert!(!app.matches(Tab::Prs, &i));
         app.viewer = Some("will".into());
-        assert!(app.matches(&i));
+        assert!(app.matches(Tab::Prs, &i));
     }
 
     fn loaded_app() -> App {
@@ -1394,20 +1617,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enter_opens_and_esc_closes_detail() {
+    async fn enter_on_an_item_without_agents_starts_one_and_l_opens_the_details() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Enter);
-        assert!(app.detail_open);
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::New));
         press(&mut app, KeyCode::Esc);
-        assert!(!app.detail_open);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.pane, Pane::Detail);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Prs);
+        assert!(app.detail_open, "the details never close");
     }
 
     #[tokio::test]
-    async fn tab_switches_and_clears_selection() {
+    async fn tab_moves_to_the_next_column_even_when_it_is_empty() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Tab);
-        assert!(app.tab == Tab::Issues);
-        assert_eq!(app.selected, None);
+        assert_eq!(app.pane, Pane::Issues);
+        assert_eq!(app.selected, None, "there are no issues to select");
     }
 
     #[tokio::test]
@@ -1423,7 +1650,7 @@ mod tests {
     #[tokio::test]
     async fn approve_ignored_on_issues_tab() {
         let mut app = loaded_app();
-        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('1'));
         press(&mut app, KeyCode::Char('a'));
         assert!(matches!(app.mode, Mode::Normal));
     }
@@ -1433,9 +1660,9 @@ mod tests {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Char('b'));
-        assert_eq!(app.visible().len(), 1);
+        assert_eq!(app.visible_of(Tab::Prs).len(), 1);
         press(&mut app, KeyCode::Esc);
-        assert_eq!(app.visible().len(), 3);
+        assert_eq!(app.visible_of(Tab::Prs).len(), 3);
     }
 
     #[tokio::test]
@@ -1474,7 +1701,7 @@ mod tests {
         app.update(Msg::List(Ok(snap)));
         assert_eq!(app.selected.as_deref(), Some("a2"));
         assert!(app.ghost_selected());
-        assert_eq!(app.visible().len(), 3);
+        assert_eq!(app.visible_of(Tab::Prs).len(), 3);
         app.label_ghost("a2", "MERGED");
         let shown = app.selected_item().unwrap();
         assert_eq!(shown.gone.as_deref(), Some("MERGED"));
@@ -1490,7 +1717,7 @@ mod tests {
 
         press(&mut app, KeyCode::Char('k'));
         assert!(app.ghost.is_none());
-        assert_eq!(app.visible().len(), 2);
+        assert_eq!(app.visible_of(Tab::Prs).len(), 2);
     }
 
     #[tokio::test]
@@ -1544,29 +1771,29 @@ mod tests {
     async fn claude_key_prefills_prompt_and_esc_cancels() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('r'));
-        assert!(matches!(app.mode, Mode::Claude));
-        assert_eq!(app.input, Config::default().claude_prompt);
+        assert!(matches!(app.mode, Mode::Compose(_)));
+        assert_eq!(compose_text(&app), Config::default().claude_prompt);
         press(&mut app, KeyCode::Esc);
         assert!(matches!(app.mode, Mode::Normal));
-        assert!(app.runs.is_empty());
+        assert!(app.agents.is_empty());
     }
 
     #[tokio::test]
     async fn claude_prompt_is_editable() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('r'));
-        for _ in 0..app.input.len() {
+        for _ in 0..compose_text(&app).chars().count() {
             press(&mut app, KeyCode::Backspace);
         }
         press(&mut app, KeyCode::Char('h'));
         press(&mut app, KeyCode::Char('i'));
-        assert_eq!(app.input, "hi");
+        assert_eq!(compose_text(&app), "hi");
     }
 
     #[tokio::test]
     async fn claude_is_pr_only_and_blocked_in_demo_and_on_ghosts() {
         let mut app = loaded_app();
-        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('1'));
         press(&mut app, KeyCode::Char('r'));
         assert!(matches!(app.mode, Mode::Normal));
 
@@ -1574,13 +1801,13 @@ mod tests {
         app.demo = true;
         press(&mut app, KeyCode::Char('r'));
         assert!(
-            matches!(app.mode, Mode::Claude),
+            matches!(app.mode, Mode::Compose(_)),
             "demo mode still shows the prompt editor"
         );
         press(&mut app, KeyCode::Enter);
         assert!(matches!(app.mode, Mode::Normal));
         assert!(app.status.as_ref().is_some_and(|s| s.error));
-        assert!(app.runs.is_empty());
+        assert!(app.agents.is_empty());
 
         let mut app = loaded_app();
         app.update(Msg::List(Ok(Snapshot {
@@ -1609,113 +1836,1695 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn starting_claude_records_one_run_per_pr_and_opens_details() {
+    async fn starting_an_agent_records_one_run_per_item() {
         let (mut app, mut rx) = no_checkout_app();
-        assert!(!app.detail_open);
-        app.start_claude("do it".into());
+        start(&mut app, "do it");
         assert!(app.detail_open, "the run is shown in the PR view");
         assert_eq!(app.running_count(), 1);
-        assert!(app.is_busy("a2"));
-        assert_eq!(app.runs["a2"].prompt, "do it");
+        assert!(busy(&app, "a2"));
+        assert_eq!(app.agents[0].prompt, "do it");
+        assert_eq!(app.agents[0].backend, "claude");
 
-        app.start_claude("again".into());
-        assert_eq!(app.runs.len(), 1);
-        assert_eq!(app.runs["a2"].prompt, "do it", "second start is refused");
+        start(&mut app, "again");
+        assert_eq!(app.agents.len(), 1, "second start is refused");
         assert!(app.status.as_ref().is_some_and(|s| s.error));
 
-        let Some(Msg::ClaudeDone(id, r)) = rx.recv().await else {
+        let Some(Msg::AgentDone(id, r)) = rx.recv().await else {
             panic!("no completion")
         };
-        assert_eq!(id, "a2");
+        assert_eq!(id, app.agents[0].id);
         assert!(
             r.is_err(),
             "no repo_roots, so the checkout lookup must fail"
         );
-        app.update(Msg::ClaudeDone(id, r));
-        assert!(!app.is_busy("a2"));
-        assert!(matches!(app.runs["a2"].state, RunState::Failed(_)));
-        assert!(app.runs["a2"].finished.is_some());
+        app.update(Msg::AgentDone(id, r));
+        assert!(!busy(&app, "a2"));
+        assert_eq!(app.agents[0].state, State::Failed);
+        assert!(app.agents[0].finished_at.is_some());
     }
 
     #[tokio::test]
-    async fn different_prs_can_run_at_once_and_a_finished_pr_can_rerun() {
+    async fn an_at_prefix_picks_the_backend_and_unknown_ones_are_refused() {
         let (mut app, _rx) = no_checkout_app();
-        app.start_claude("first".into());
+        assert_eq!(
+            app.split_backend("@codex fix it"),
+            ("codex".into(), "fix it".into())
+        );
+        assert_eq!(
+            app.split_backend("fix it"),
+            ("claude".into(), "fix it".into())
+        );
+        start(&mut app, "@pi go");
+        assert_eq!(app.agents[0].backend, "pi");
+        assert_eq!(app.agents[0].prompt, "go");
         press(&mut app, KeyCode::Char('j'));
-        app.start_claude("second".into());
+        start(&mut app, "@nope go");
+        assert_eq!(app.agents.len(), 1);
+        let status = app.status.as_ref().unwrap();
+        assert!(status.error && status.text.contains("known: claude, codex, pi"));
+        start(&mut app, "@pi");
+        assert_eq!(app.agents.len(), 1, "an empty task is refused");
+    }
+
+    fn outcome(code: i32) -> runner::Outcome {
+        runner::Outcome {
+            code,
+            kept_worktree: None,
+        }
+    }
+
+    fn log_with(name: &str, output: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pane-app-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("a.log");
+        std::fs::write(&log, format!("--- prompt ---\np\n--- output ---\n{output}")).unwrap();
+        log
+    }
+
+    fn running_agent(id: &str, item_id: &str, log: std::path::PathBuf) -> Agent {
+        let origin = Origin {
+            item_id: item_id.into(),
+            repo: "a".into(),
+            repo_full: "o/a".into(),
+            number: 1,
+            is_pr: true,
+            url: format!("https://github.com/o/a/pull/{}", &item_id[1..]),
+        };
+        Agent::new(id.into(), "claude".into(), "p".into(), origin, log, 100)
+    }
+
+    #[tokio::test]
+    async fn different_items_can_run_at_once_and_a_finished_one_can_rerun() {
+        let (mut app, _rx) = no_checkout_app();
+        start(&mut app, "first");
+        press(&mut app, KeyCode::Char('j'));
+        start(&mut app, "second");
         assert_eq!(app.running_count(), 2);
 
-        app.update(Msg::ClaudeDone(
-            "a2".into(),
-            Ok(claude::Outcome {
-                code: 0,
-                summary: None,
-                kept_worktree: None,
-            }),
-        ));
+        let first = app.agents[0].id.clone();
+        app.update(Msg::AgentDone(first, Ok(outcome(0))));
         assert_eq!(app.running_count(), 1);
         press(&mut app, KeyCode::Char('k'));
-        app.start_claude("third".into());
+        start(&mut app, "third");
         assert_eq!(
-            app.runs["a2"].prompt, "third",
-            "a new run replaces the old result"
+            app.agents.len(),
+            3,
+            "a new run is added next to the old one"
         );
-        assert!(app.runs["a2"].summary.is_none());
+        assert_eq!(app.agents[2].prompt, "third");
+        assert_eq!(app.agents_for(&app.selected_item().unwrap()).len(), 2);
     }
 
     #[tokio::test]
     async fn completion_states_set_status_and_store_results() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::new(Config::default(), tx, Arc::new(Notify::new()));
-        let run = || ClaudeRun {
-            repo: "r".into(),
-            repo_full: "o/r".into(),
-            number: 1,
-            prompt: "p".into(),
-            started: Instant::now(),
-            finished: None,
-            state: RunState::Running,
-            log: "/tmp/x.log".into(),
-            kept_worktree: None,
-            summary: None,
-        };
-        app.runs.insert("x".into(), run());
-        app.runs.insert("y".into(), run());
-        app.update(Msg::ClaudeDone(
-            "x".into(),
-            Ok(claude::Outcome {
-                code: 0,
-                summary: Some("All checks fixed.\nDetails follow.".into()),
-                kept_worktree: None,
-            }),
+        app.agents.push(running_agent(
+            "x",
+            "a1",
+            log_with("x", "All checks fixed.\nDetails follow."),
         ));
+        app.agents
+            .push(running_agent("y", "a2", log_with("y", "partial")));
+        app.update(Msg::AgentDone("x".into(), Ok(outcome(0))));
         assert!(app.status.as_ref().is_some_and(|s| !s.error
             && s.text.contains("All checks fixed.")
             && !s.text.contains("Details")));
+        assert_eq!(app.agents[0].state, State::Done);
         assert_eq!(
-            app.runs["x"].summary.as_deref(),
+            app.agents[0].summary.as_deref(),
             Some("All checks fixed.\nDetails follow.")
         );
-        app.update(Msg::ClaudeDone(
+        app.update(Msg::AgentDone(
             "y".into(),
-            Ok(claude::Outcome {
+            Ok(runner::Outcome {
                 code: 2,
-                summary: None,
                 kept_worktree: Some("/tmp/wt".into()),
             }),
         ));
         assert!(app
             .status
             .as_ref()
-            .is_some_and(|s| s.error && s.text.contains("exited 2")));
+            .is_some_and(|s| s.error && s.text.contains("exited with code 2")));
+        assert_eq!(app.agents[1].state, State::Failed);
         assert_eq!(
-            app.runs["y"].kept_worktree.as_deref(),
+            app.agents[1].kept_worktree.as_deref(),
             Some(std::path::Path::new("/tmp/wt"))
         );
     }
 
+    fn agent_on(id: &str, item_id: &str, state: State, started: u64) -> Agent {
+        let mut a = running_agent(id, item_id, "/tmp/none.log".into());
+        a.state = state;
+        a.started_at = started;
+        a.report = Some(format!("report {id}"));
+        a.summary = Some(format!("summary {id}"));
+        a
+    }
+
+    /// a1 has an agent that needs input, a2 a running one, b3 a finished one.
+    fn app_with_agents() -> App {
+        let mut app = loaded_app();
+        app.all_columns = true;
+        app.agents
+            .push(agent_on("n1", "a1", State::NeedsInput, 100));
+        app.agents.push(agent_on("r2", "a2", State::Running, 200));
+        let mut done = agent_on("d3", "b3", State::Done, 300);
+        done.origin.url = "https://github.com/o/b/pull/3".into();
+        done.origin.repo = "b".into();
+        done.origin.repo_full = "o/b".into();
+        done.origin.number = 3;
+        app.agents.push(done);
+        app
+    }
+
     #[tokio::test]
-    async fn there_is_no_runs_list_key() {
+    async fn agents_are_grouped_by_urgency_and_dismissed_ones_are_hidden() {
+        let mut app = app_with_agents();
+        app.agents.push(agent_on("old", "a1", State::Done, 50));
+        app.agents[3].archived = true;
+        let groups = app.agent_groups();
+        let kinds: Vec<_> = groups.iter().map(|(g, _)| *g).collect();
+        assert_eq!(
+            kinds,
+            [
+                crate::agents::Group::NeedsInput,
+                crate::agents::Group::Ready,
+                crate::agents::Group::Running
+            ]
+        );
+        assert_eq!(app.agent_count(), 3);
+        assert_eq!(app.attention_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn moving_through_agents_moves_the_pr_pane_to_their_item() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.pane, Pane::Agents);
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+        assert!(app.detail_open, "the item opens beside the agents");
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.agent_sel.as_deref(), Some("d3"));
+        assert_eq!(app.selected.as_deref(), Some("b3"));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.selected.as_deref(), Some("a2"));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"), "clamps at the end");
+        press(&mut app, KeyCode::Char('3'));
+        assert_ne!(app.pane, Pane::Agents);
+    }
+
+    #[tokio::test]
+    async fn left_and_right_move_between_issues_agents_prs_and_details() {
+        let mut app = app_with_agents();
+        assert_eq!(app.pane, Pane::Prs);
+        assert!(app.detail_open, "the details are always open");
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::Detail);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::Detail, "details are the right edge");
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Prs);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Agents);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Issues);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Issues, "issues are the left edge");
+    }
+
+    #[tokio::test]
+    async fn right_from_an_agent_lands_on_its_pr_because_the_columns_stay_linked() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
+        assert_eq!(
+            app.sel_pr.as_deref(),
+            Some("a1"),
+            "aligned when the agent was selected"
+        );
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::Prs);
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(
+            app.agent_sel.as_deref(),
+            Some("n1"),
+            "and back to the same agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_the_details_up_and_down_scroll_instead_of_moving_the_selection() {
+        let mut app = app_with_agents();
+        let before = app.selected.clone();
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.detail_scroll, 3);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.detail_scroll, 2);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.detail_scroll, 0);
+        assert_eq!(app.selected, before);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.pane, Pane::Prs, "esc returns to the list");
+    }
+
+    #[tokio::test]
+    async fn resize_keys_move_width_between_the_focused_column_and_its_neighbour() {
+        let mut app = loaded_app();
+        assert_eq!(app.weights, [20, 22, 24, 34]);
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('.'));
+        assert_eq!(
+            app.weights,
+            [20, 25, 21, 34],
+            "agents take from the PR column"
+        );
+        press(&mut app, KeyCode::Char(','));
+        press(&mut app, KeyCode::Char(','));
+        assert_eq!(app.weights, [20, 19, 27, 34]);
+        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('>'));
+        assert_eq!(
+            app.weights,
+            [20, 19, 30, 31],
+            "the PR column takes from the details"
+        );
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char('>'));
+        assert_eq!(
+            app.weights,
+            [20, 19, 27, 34],
+            "growing the details takes from the PRs"
+        );
+        for _ in 0..30 {
+            press(&mut app, KeyCode::Char('>'));
+        }
+        assert_eq!(app.weights[2], 8, "a column never gets narrower than 8%");
+        assert_eq!(app.weights.iter().sum::<u16>(), 100);
+    }
+
+    #[tokio::test]
+    async fn dragging_a_border_resizes_and_a_drag_elsewhere_does_not() {
+        let mut app = loaded_app();
+        app.all_columns = true;
+        app.body_area = Rect::new(0, 1, 200, 40);
+        app.divs = [
+            Rect::new(39, 1, 2, 40),
+            Rect::new(83, 1, 2, 40),
+            Rect::new(131, 1, 2, 40),
+        ];
+        let mouse = |kind, x| {
+            Msg::Term(Event::Mouse(MouseEvent {
+                kind,
+                column: x,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        app.update(mouse(MouseEventKind::Down(MouseButton::Left), 40));
+        app.update(mouse(MouseEventKind::Drag(MouseButton::Left), 60));
+        app.update(mouse(MouseEventKind::Up(MouseButton::Left), 60));
+        assert_eq!(app.weights, [30, 12, 24, 34]);
+        app.update(mouse(MouseEventKind::Down(MouseButton::Left), 132));
+        app.update(mouse(MouseEventKind::Drag(MouseButton::Left), 150));
+        app.update(mouse(MouseEventKind::Up(MouseButton::Left), 150));
+        assert_eq!(app.weights, [30, 12, 33, 25]);
+        app.update(mouse(MouseEventKind::Drag(MouseButton::Left), 10));
+        assert_eq!(
+            app.weights,
+            [30, 12, 33, 25],
+            "a drag that did not start on a border does nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn actions_taken_from_the_agents_column_act_on_its_pr() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('m'));
+        assert!(
+            matches!(app.mode, Mode::Confirm(Op::Merge(_))),
+            "merge applies to the followed PR"
+        );
+    }
+
+    #[tokio::test]
+    async fn g_opens_a_search_that_lists_what_is_linked_to_the_selection_first() {
+        let mut app = app_with_agents();
+        app.select(Some("a1".into()));
+        press(&mut app, KeyCode::Char('g'));
+        assert!(matches!(app.mode, Mode::Goto(_)));
+        let rows = app.goto_rows("");
+        assert_eq!(rows.len(), 1, "only n1 is linked to PR a1");
+        assert_eq!((rows[0].pane, rows[0].id.as_str()), (Pane::Agents, "n1"));
+        assert!(rows[0].linked);
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.pane, Pane::Agents);
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
+    }
+
+    #[tokio::test]
+    async fn typing_in_the_search_finds_items_and_agents_by_words_and_numbers() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('g'));
+        type_text(&mut app, "title 3");
+        let rows = app.goto_rows("title 3");
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].pane, rows[0].id.as_str()), (Pane::Prs, "b3"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.pane, Pane::Prs);
+        assert_eq!(app.selected.as_deref(), Some("b3"));
+        assert_eq!(app.agent_sel.as_deref(), Some("d3"), "its agent follows");
+
+        press(&mut app, KeyCode::Char('g'));
+        type_text(&mut app, "report r2");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.pane, Pane::Agents);
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"));
+        assert_eq!(app.sel_pr.as_deref(), Some("a2"), "and the PR it works on");
+
+        assert_eq!(app.goto_rows("#2").len(), 1, "a number finds the item");
+        assert_eq!(app.goto_rows("o/a#1").len(), 1, "so does owner/name#number");
+        assert!(app.goto_rows("no such thing").is_empty());
+    }
+
+    #[tokio::test]
+    async fn going_to_a_row_the_filter_hides_clears_that_columns_filter() {
+        let mut app = app_with_agents();
+        app.filters[1] = "zzz".into();
+        app.agent_filter = "zzz".into();
+        app.jump_to(Pane::Prs, "b3");
+        assert!(app.filters[1].is_empty());
+        assert_eq!(app.selected.as_deref(), Some("b3"));
+        app.jump_to(Pane::Agents, "r2");
+        assert!(app.agent_filter.is_empty());
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"));
+    }
+
+    #[tokio::test]
+    async fn esc_closes_the_search_without_moving() {
+        let mut app = app_with_agents();
+        let before = (app.pane, app.selected.clone());
+        press(&mut app, KeyCode::Char('g'));
+        type_text(&mut app, "title");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!((app.pane, app.selected.clone()), before);
+    }
+
+    fn linked_app() -> App {
+        let mut app = loaded_app();
+        let mut issue = item("a", 10, 1);
+        issue.id = "i10".into();
+        issue.kind = Kind::Issue;
+        issue.url = "https://github.com/o/a/issues/10".into();
+        let mut other = item("a", 11, 1);
+        other.id = "i11".into();
+        other.kind = Kind::Issue;
+        other.url = "https://github.com/o/a/issues/11".into();
+        app.issues = vec![issue, other];
+        app.prs.iter_mut().find(|p| p.id == "a2").unwrap().closes = vec!["o/a#10".into()];
+        app.agents
+            .push(agent_on("on_pr", "a2", State::Running, 100));
+        let mut from_issue = agent_on("on_issue", "i10", State::NeedsInput, 90);
+        from_issue.origin.is_pr = false;
+        from_issue.origin.url = "https://github.com/o/a/issues/10".into();
+        app.agents.push(from_issue);
+        app.ensure_selection();
+        app
+    }
+
+    #[tokio::test]
+    async fn selecting_an_issue_aligns_its_agents_and_prs() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Issues, "i10");
+        assert_eq!(app.pane, Pane::Issues);
+        assert_eq!(app.sel_pr.as_deref(), Some("a2"), "the PR that closes it");
+        assert_eq!(
+            app.agent_sel.as_deref(),
+            Some("on_issue"),
+            "needing input sorts first"
+        );
+        assert_eq!(app.links.agents, ["on_issue", "on_pr"]);
+        assert_eq!(app.aligned, [true, true, true]);
+        assert_eq!(app.selected.as_deref(), Some("i10"));
+        assert!(app.is_linked(Pane::Prs, "a2") && app.is_linked(Pane::Agents, "on_pr"));
+    }
+
+    #[tokio::test]
+    async fn selecting_a_pr_aligns_the_issue_it_closes_and_its_agents() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Prs, "a2");
+        assert_eq!(app.sel_issue.as_deref(), Some("i10"));
+        assert_eq!(app.links.issues, ["i10"]);
+        assert!(app.links.agents.contains(&"on_pr".to_string()));
+        assert!(app.aligned[0] && app.aligned[1]);
+    }
+
+    #[tokio::test]
+    async fn selecting_an_agent_aligns_its_issue_and_pr_and_leaves_unrelated_columns_alone() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Agents, "on_issue");
+        assert_eq!(app.sel_issue.as_deref(), Some("i10"));
+        assert_eq!(
+            app.sel_pr.as_deref(),
+            Some("a2"),
+            "the PR that closes its issue"
+        );
+        app.jump_to(Pane::Prs, "a1");
+        assert!(
+            !app.aligned[0],
+            "a1 closes no issue, so that column is not aligned"
+        );
+        assert_eq!(
+            app.sel_issue.as_deref(),
+            Some("i10"),
+            "it keeps its own selection"
+        );
+        app.jump_to(Pane::Issues, "i11");
+        assert_eq!(
+            app.aligned,
+            [true, false, false],
+            "nothing is linked to i11"
+        );
+        assert!(app.links.agents.is_empty() && app.links.prs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_details_follow_the_selection_in_every_column() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Issues, "i10");
+        assert_eq!(app.selected.as_deref(), Some("i10"));
+        assert!(!app.show_agent);
+        app.jump_to(Pane::Agents, "on_pr");
+        assert!(app.show_agent, "an agent shows its own page");
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("a2"),
+            "actions apply to its PR"
+        );
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::Prs);
+        assert!(!app.show_agent);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.pane, Pane::Detail);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.pane, Pane::Agents);
+        assert!(app.show_agent);
+    }
+
+    #[tokio::test]
+    async fn an_issue_in_a_pr_title_or_description_links_them() {
+        let mut app = loaded_app();
+        let mut issue = item("a", 10, 1);
+        issue.id = "i10".into();
+        issue.kind = Kind::Issue;
+        app.issues = vec![issue];
+        app.add_body_refs("a1", "This fixes #10 and mentions other/repo#3");
+        assert_eq!(
+            app.prs.iter().find(|p| p.id == "a1").unwrap().closes,
+            ["o/a#10", "other/repo#3"]
+        );
+        app.jump_to(Pane::Prs, "a1");
+        assert_eq!(
+            app.links.issues,
+            ["i10"],
+            "only issues in the list are linked"
+        );
+        app.add_body_refs("i10", "ignored: issues are not scanned");
+        app.add_body_refs("a1", "#10 again");
+        assert_eq!(
+            app.prs.iter().find(|p| p.id == "a1").unwrap().closes.len(),
+            2
+        );
+    }
+
+    fn linear_item(ident: &str, repo_full: &str, closes: &[&str]) -> Item {
+        let mut i = item("SCA", 1, 1);
+        i.id = format!("lin-{ident}");
+        i.kind = Kind::Issue;
+        i.title = format!("linear {ident}");
+        i.url = format!("https://linear.app/x/issue/{ident}");
+        i.repo = ident.split('-').next().unwrap().into();
+        i.repo_full = repo_full.into();
+        i.source = crate::gh::Source::Linear;
+        i.ident = ident.into();
+        i.mine = true;
+        i.closes = closes.iter().map(|c| c.to_string()).collect();
+        i
+    }
+
+    #[tokio::test]
+    async fn a_prs_title_naming_a_linear_issue_links_the_two() {
+        let mut app = loaded_app();
+        app.issues.push(linear_item("SCA-7", "o/a", &[]));
+        app.prs.iter_mut().find(|p| p.id == "a2").unwrap().closes = vec!["SCA-7".into()];
+        app.jump_to(Pane::Prs, "a2");
+        assert_eq!(app.links.issues, ["lin-SCA-7"]);
+        app.jump_to(Pane::Issues, "lin-SCA-7");
+        assert_eq!(app.sel_pr.as_deref(), Some("a2"));
+        assert_eq!(app.selected.as_deref(), Some("lin-SCA-7"));
+    }
+
+    #[tokio::test]
+    async fn a_linear_issue_with_an_attached_pr_links_from_its_side() {
+        let mut app = loaded_app();
+        app.issues.push(linear_item("SCA-8", "o/a", &["o/a#1"]));
+        app.jump_to(Pane::Issues, "lin-SCA-8");
+        assert_eq!(
+            app.links.prs,
+            ["a1"],
+            "attached through Linear's GitHub integration"
+        );
+        app.jump_to(Pane::Prs, "a1");
+        assert_eq!(app.links.issues, ["lin-SCA-8"]);
+    }
+
+    #[tokio::test]
+    async fn agents_link_to_a_linear_issue_through_its_pr_or_their_own_text() {
+        let mut app = loaded_app();
+        app.issues.push(linear_item("SCA-9", "o/a", &["o/a#2"]));
+        app.agents
+            .push(agent_on("on_pr", "a2", State::Running, 100));
+        let mut talker = agent_on("talker", "zz", State::Done, 50);
+        talker.origin.item_id = String::new();
+        talker.refs = vec!["SCA-9".into()];
+        app.agents.push(talker);
+        app.jump_to(Pane::Issues, "lin-SCA-9");
+        assert_eq!(
+            app.links.agents,
+            ["on_pr", "talker"],
+            "by the PR, and by naming it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_linear_origin_is_labelled_with_its_identifier() {
+        let i = linear_item("SCA-10", "o/a", &[]);
+        let o = Origin::of(&i);
+        assert_eq!(o.label(), "SCA-10");
+        assert_eq!(o.item_id, "lin-SCA-10");
+        assert!(!o.is_pr && o.repo_full == "o/a");
+    }
+
+    #[tokio::test]
+    async fn an_agent_on_a_linear_issue_needs_a_repository_and_gets_the_issue_as_context() {
+        let (mut app, _rx) = no_checkout_app();
+        app.issues.push(linear_item("SCA-11", "", &[]));
+        app.jump_to(Pane::Issues, "lin-SCA-11");
+        assert_eq!(app.start_agents("fix it".into(), vec!["claude".into()]), 0);
+        let status = app.status.as_ref().unwrap();
+        assert!(
+            status.error && status.text.contains("linear.team_repos.SCA"),
+            "{}",
+            status.text
+        );
+        app.issues.retain(|i| i.id != "lin-SCA-11");
+        app.issues.push(linear_item("SCA-11", "o/a", &[]));
+        app.jump_to(Pane::Issues, "lin-SCA-11");
+        assert_eq!(app.start_agents("fix it".into(), vec!["claude".into()]), 1);
+        assert_eq!(app.agents[0].origin.label(), "SCA-11");
+        let p = runner::build_prompt(&linear_item("SCA-11", "o/a", &[]), "fix it", true);
+        assert!(
+            p.starts_with("Context: Linear issue SCA-11 \"linear SCA-11\""),
+            "{p}"
+        );
+        assert!(p.contains("The code is in o/a"));
+    }
+
+    #[tokio::test]
+    async fn github_refreshes_keep_the_linear_issues() {
+        let mut app = loaded_app();
+        app.on_linear(Ok(vec![linear_item("SCA-1", "o/a", &[])]));
+        assert_eq!(app.issues.len(), 1);
+        app.update(Msg::List(Ok(Snapshot {
+            prs: vec![item("a", 1, 1)],
+            issues: vec![],
+            rate_remaining: None,
+        })));
+        assert!(
+            app.issues.iter().any(|i| i.ident == "SCA-1"),
+            "a full refresh keeps Linear's"
+        );
+        app.update(Msg::RepoList("o/a".into(), Ok(Snapshot::default())));
+        assert!(
+            app.issues.iter().any(|i| i.ident == "SCA-1"),
+            "so does a repo refresh"
+        );
+        app.on_linear(Ok(vec![linear_item("SCA-2", "o/a", &[])]));
+        let idents: Vec<&str> = app.issues.iter().map(|i| i.ident.as_str()).collect();
+        assert_eq!(idents, ["SCA-2"], "Linear's own list is replaced");
+    }
+
+    #[tokio::test]
+    async fn a_linear_error_is_shown_once_and_keeps_the_old_issues() {
+        let mut app = loaded_app();
+        app.on_linear(Ok(vec![linear_item("SCA-1", "", &[])]));
+        app.on_linear(Err("Linear: bad key".into()));
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+        app.status = None;
+        app.on_linear(Err("Linear: bad key".into()));
+        assert!(app.status.is_none(), "not repeated every refresh");
+        assert_eq!(app.issues.len(), 1);
+        app.on_linear(Ok(vec![]));
+        assert!(app.issues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_mine_filter_counts_linear_issues_assigned_to_you() {
+        let mut app = loaded_app();
+        app.viewer = Some("will".into());
+        let mut mine = linear_item("SCA-3", "", &[]);
+        mine.author = "someone else".into();
+        let mut theirs = linear_item("SCA-4", "", &[]);
+        theirs.mine = false;
+        theirs.author = "will".into();
+        app.issues = vec![mine, theirs];
+        app.mine = true;
+        let shown: Vec<String> = app
+            .visible_of(Tab::Issues)
+            .iter()
+            .map(|i| i.ident.clone())
+            .collect();
+        assert_eq!(
+            shown,
+            ["SCA-3"],
+            "assignment decides for Linear, not the author's name"
+        );
+    }
+
+    #[tokio::test]
+    async fn linear_teams_are_their_own_groups_apart_from_github_repos() {
+        let mut app = loaded_app();
+        let mut gh_issue = item("SCA", 5, 1);
+        gh_issue.kind = Kind::Issue;
+        gh_issue.id = "gh-sca".into();
+        app.issues = vec![gh_issue, linear_item("SCA-5", "o/SCA", &[])];
+        let order = group_order(&app.issues);
+        let groups: Vec<String> = order.iter().map(|i| app.issues[*i].group()).collect();
+        assert_eq!(groups.len(), 2);
+        assert_ne!(groups[0], groups[1], "same name, different tracker");
+    }
+
+    #[tokio::test]
+    async fn a_prs_description_naming_a_linear_issue_links_it() {
+        let mut app = loaded_app();
+        app.issues.push(linear_item("SCA-6", "", &[]));
+        app.add_body_refs("a1", "Implements sca-6? No: SCA-6, per the plan");
+        assert!(app
+            .prs
+            .iter()
+            .find(|p| p.id == "a1")
+            .unwrap()
+            .closes
+            .contains(&"SCA-6".to_string()));
+        app.jump_to(Pane::Prs, "a1");
+        assert_eq!(app.links.issues, ["lin-SCA-6"]);
+    }
+
+    #[tokio::test]
+    async fn focusing_on_an_agent_shows_just_it_its_issues_and_its_prs() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Agents, "on_issue");
+        let before = app.visible_agent_ids().len();
+        assert!(before > 1);
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.focus.as_ref().unwrap().agents, ["on_issue"]);
+        assert_eq!(app.visible_agent_ids(), ["on_issue"]);
+        let ids = |app: &App, t: Tab| -> Vec<String> {
+            app.visible_of(t).iter().map(|i| i.id.clone()).collect()
+        };
+        assert_eq!(
+            ids(&app, Tab::Issues),
+            ["i10"],
+            "its issue, not the other one"
+        );
+        assert_eq!(
+            ids(&app, Tab::Prs),
+            ["a2"],
+            "the PR that closes it, not a1 or b3"
+        );
+        press(&mut app, KeyCode::Char('z'));
+        assert!(app.focus.is_none());
+        assert_eq!(app.visible_agent_ids().len(), before);
+        assert!(app.visible_of(Tab::Prs).len() > 1);
+    }
+
+    #[tokio::test]
+    async fn focusing_on_a_pr_or_an_issue_keeps_its_chain() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Prs, "a2");
+        app.toggle_focus();
+        let f = app.focus.clone().unwrap();
+        assert_eq!(f.prs, ["a2"]);
+        assert_eq!(f.issues, ["i10"]);
+        assert!(f.agents.contains(&"on_pr".to_string()));
+        assert_eq!(f.label, "a#2");
+        app.toggle_focus();
+        app.jump_to(Pane::Issues, "i11");
+        app.toggle_focus();
+        let f = app.focus.clone().unwrap();
+        assert_eq!(f.issues, ["i11"]);
+        assert!(f.agents.is_empty() && f.prs.is_empty());
+        assert!(
+            app.visible_agent_ids().is_empty(),
+            "nothing is linked to i11"
+        );
+        assert_eq!(app.visible_of(Tab::Prs).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn moving_inside_a_focus_stays_inside_it_and_esc_ends_it() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Issues, "i10");
+        app.toggle_focus();
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.visible_agent_ids().len(), 2, "both agents on the chain");
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        assert!(app
+            .visible_agent_ids()
+            .contains(&app.agent_sel.clone().unwrap()));
+        assert!(app.focus.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.focus.is_none(), "esc widens again");
+    }
+
+    #[tokio::test]
+    async fn a_filter_is_cleared_before_the_focus_and_going_elsewhere_ends_the_focus() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Issues, "i10");
+        app.toggle_focus();
+        app.filters[0] = "linear".into();
+        press(&mut app, KeyCode::Esc);
+        assert!(app.filters[0].is_empty() && app.focus.is_some());
+        app.jump_to(Pane::Prs, "a1");
+        assert!(
+            app.focus.is_none(),
+            "a1 is outside the focus, so the focus ends"
+        );
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+    }
+
+    #[tokio::test]
+    async fn z_needs_something_selected() {
+        let mut app = loaded_app();
+        app.sel_pr = None;
+        app.selected = None;
+        app.pane = Pane::Issues;
+        press(&mut app, KeyCode::Char('z'));
+        assert!(app.focus.is_none());
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+    }
+
+    #[tokio::test]
+    async fn an_issue_run_that_opened_a_pr_is_found_from_both() {
+        let mut app = loaded_app();
+        let mut issue = item("a", 9, 1);
+        issue.id = "i9".into();
+        issue.kind = Kind::Issue;
+        issue.url = "https://github.com/o/a/issues/9".into();
+        app.issues.push(issue.clone());
+        let mut run = agent_on("iss", "i9", State::Done, 10);
+        run.origin.is_pr = false;
+        run.origin.url = issue.url.clone();
+        run.prs.push("https://github.com/o/a/pull/2".into());
+        app.agents.push(run);
+        let pr = app.prs.iter().find(|p| p.id == "a2").unwrap().clone();
+        assert_eq!(app.agents_for(&pr).len(), 1);
+        assert_eq!(app.agents_for(&issue).len(), 1);
+        app.select_agent("iss".into());
+        assert_eq!(
+            app.selected.as_deref(),
+            Some("a2"),
+            "shows the PR it opened"
+        );
+        assert_eq!(
+            app.agent_groups()[0].0,
+            crate::agents::Group::Ready,
+            "a finished run with an open PR is ready for review"
+        );
+    }
+
+    #[tokio::test]
+    async fn p_cycles_through_agents_that_need_input() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.pane, Pane::Agents);
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
+        app.agents.push(agent_on("n4", "b3", State::Failed, 400));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.agent_sel.as_deref(), Some("n4"));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"), "wraps");
+
+        let mut none = loaded_app();
+        press(&mut none, KeyCode::Char('p'));
+        assert_ne!(none.pane, Pane::Agents);
+        assert!(none.status.is_some());
+    }
+
+    #[tokio::test]
+    async fn badges_mark_items_that_need_attention() {
+        let app = app_with_agents();
+        let badge = |id: &str| {
+            let i = app.item_by_id(id).unwrap().clone();
+            app.agent_badge(&i).map(|(g, _)| g)
+        };
+        assert_eq!(badge("a1"), Some("?"));
+        assert_eq!(badge("a2"), Some(app.spinner()));
+        assert_eq!(badge("b3"), None, "finished and clean: no badge");
+    }
+
+    #[tokio::test]
+    async fn s_answers_a_waiting_agent_with_a_new_run_for_the_same_item() {
+        let (mut app, _rx) = no_checkout_app();
+        let mut waiting = agent_on("w", "a2", State::NeedsInput, 5);
+        waiting.backend = "codex".into();
+        app.agents.push(waiting);
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::Message("w".into())));
+        for c in "per key".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.agents.len(), 2);
+        assert!(app.agents[0].archived, "the answered run is replaced");
+        assert_eq!(app.agents[1].prompt, "↩ per key");
+        assert_eq!(app.agents[1].backend, "codex", "same backend");
+        assert_eq!(app.agents[1].origin.item_id, "a2");
+    }
+
+    #[tokio::test]
+    async fn s_does_nothing_unless_an_agent_is_waiting() {
+        let mut app = app_with_agents();
+        app.select(Some("a2".into()));
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+        app.select(Some("a1".into()));
+        press(&mut app, KeyCode::Char('s'));
+        assert!(
+            matches!(app.mode, Mode::Compose(_)),
+            "a1 has a waiting agent"
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.agents.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn x_dismisses_a_finished_agent_and_confirms_before_stopping_a_running_one() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"));
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(&app.mode, Mode::StopAgent(id) if id == "r2"));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(!app.agents[1].stopped, "declined");
+
+        app.agent_sel = Some("d3".into());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.agents[2].archived);
+        assert_eq!(app.agent_sel.as_deref(), Some("r2"), "selection moves on");
+        assert_eq!(app.agent_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn x_still_closes_the_pr_outside_the_all_columns() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.mode, Mode::Confirm(Op::Close)));
+    }
+
+    #[tokio::test]
+    async fn n_starts_a_prompt_prefilled_for_the_kind_of_item() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.mode, Mode::Compose(_)));
+        assert_eq!(compose_text(&app), "", "a PR starts with an empty prompt");
+        press(&mut app, KeyCode::Esc);
+
+        let mut issue = item("a", 9, 9);
+        issue.id = "i9".into();
+        issue.kind = Kind::Issue;
+        app.issues.push(issue);
+        press(&mut app, KeyCode::Char('1'));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(compose_text(&app), Config::default().issue_prompt);
+    }
+
+    #[tokio::test]
+    async fn tab_cycles_issues_agents_prs_and_shift_tab_goes_back() {
+        let mut app = loaded_app();
+        assert_eq!(app.pane, Pane::Prs);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.pane, Pane::Issues);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.pane, Pane::Agents);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.pane, Pane::Prs);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.pane, Pane::Agents);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.pane, Pane::Issues);
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.pane, Pane::Prs);
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.pane, Pane::Issues);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.pane, Pane::Agents);
+    }
+
+    #[tokio::test]
+    async fn runs_that_outlived_pane_are_reattached_or_finalized() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(Config::default(), tx, Arc::new(Notify::new()));
+        let mut alive = running_agent("alive", "a1", log_with("alive", "still going"));
+        alive.pid = Some(std::process::id());
+        let dead_log = log_with("dead", "done it.\nresult: pushed");
+        let mut dead = running_agent("dead", "a2", dead_log);
+        dead.pid = Some(u32::MAX - 1);
+        let lost = running_agent("lost", "a3", log_with("lost", ""));
+        app.attach(vec![alive, dead, lost]);
+        assert!(app.agents[0].is_running(), "its process is still there");
+        assert_eq!(app.agents[1].state, State::Done);
+        assert_eq!(app.agents[1].report.as_deref(), Some("pushed"));
+        assert_eq!(app.agents[2].state, State::Failed, "no pid and no output");
+        assert!(rx.try_recv().is_err(), "nothing ended yet");
+    }
+
+    fn press_with(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+        app.update(Msg::Term(Event::Key(KeyEvent::new(code, mods))));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_runs_the_prompt_and_backslash_enter_adds_a_line() {
+        let (mut app, _rx) = no_checkout_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "first\\");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            compose_text(&app),
+            "first\n",
+            "the backslash became a newline"
+        );
+        type_text(&mut app, "second");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.agents.len(), 1);
+        assert_eq!(app.agents[0].prompt, "first\nsecond");
+    }
+
+    #[tokio::test]
+    async fn alt_enter_and_shift_enter_add_a_line() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "a");
+        press_with(&mut app, KeyCode::Enter, KeyModifiers::ALT);
+        type_text(&mut app, "b");
+        press_with(&mut app, KeyCode::Enter, KeyModifiers::SHIFT);
+        type_text(&mut app, "c");
+        assert_eq!(compose_text(&app), "a\nb\nc");
+        assert!(matches!(app.mode, Mode::Compose(_)));
+    }
+
+    #[tokio::test]
+    async fn pasting_keeps_every_line_and_does_not_submit() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        app.update(Msg::Term(Event::Paste("one\r\ntwo\n\nthree".into())));
+        assert_eq!(compose_text(&app), "one\ntwo\n\nthree");
+        assert!(matches!(app.mode, Mode::Compose(_)));
+    }
+
+    #[tokio::test]
+    async fn the_editor_moves_and_edits_like_a_text_field() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "hello world");
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Delete);
+        press_with(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        type_text(&mut app, "J");
+        press(&mut app, KeyCode::End);
+        press_with(&mut app, KeyCode::Backspace, KeyModifiers::ALT);
+        assert_eq!(compose_text(&app), "Jello ");
+        press_with(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(compose_text(&app), "");
+    }
+
+    #[tokio::test]
+    async fn an_empty_prompt_keeps_the_editor_open() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "   ");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Compose(_)));
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+        assert!(app.agents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_keeps_a_draft_for_the_next_prompt() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "a long prompt I do not want to lose");
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(compose_text(&app), "a long prompt I do not want to lose");
+        assert!(app.draft.is_none(), "taken once");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('R'));
+        assert_eq!(
+            compose_text(&app),
+            Config::default().claude_prompt,
+            "a prefilled prompt wins over the draft"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_prompt_can_start_several_backends_but_not_the_same_one_twice() {
+        let (mut app, _rx) = no_checkout_app();
+        let n = app.start_agents(
+            "compare approaches".into(),
+            vec!["claude".into(), "codex".into(), "pi".into()],
+        );
+        assert_eq!(n, 3);
+        assert_eq!(app.agents.len(), 3);
+        let mut names: Vec<&str> = app.agents.iter().map(|a| a.backend.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["claude", "codex", "pi"]);
+        assert!(app.agents.iter().all(|a| a.prompt == "compare approaches"));
+        assert_eq!(app.start_agents("again".into(), vec!["codex".into()]), 0);
+        assert_eq!(app.agents.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_backend_chip_cycle_goes_through_each_then_all() {
+        let mut c = dispatch::Compose {
+            area: crate::textarea::TextArea::default(),
+            target: Target::New,
+            title: String::new(),
+            backends: vec!["claude".into(), "codex".into(), "pi".into()],
+            chosen: vec![true, false, false],
+        };
+        let on = |c: &dispatch::Compose| c.chosen_names();
+        c.cycle(true);
+        assert_eq!(on(&c), ["codex"]);
+        c.cycle(true);
+        assert_eq!(on(&c), ["pi"]);
+        c.cycle(true);
+        assert_eq!(on(&c), ["claude", "codex", "pi"]);
+        c.cycle(true);
+        assert_eq!(on(&c), ["claude"]);
+        c.cycle(false);
+        assert_eq!(on(&c), ["claude", "codex", "pi"], "backwards wraps to all");
+        c.chosen = vec![true, true, false];
+        c.cycle(true);
+        assert_eq!(on(&c), ["claude"], "a custom mix starts the cycle over");
+    }
+
+    #[tokio::test]
+    async fn tab_in_the_editor_changes_the_backends_and_clicks_toggle_them() {
+        let mut app = loaded_app();
+        app.cfg.agents.insert(
+            "mine".into(),
+            crate::config::AgentCmd {
+                command: vec!["my-agent".into()],
+                resume: None,
+            },
+        );
+        press(&mut app, KeyCode::Char('n'));
+        let names = match &app.mode {
+            Mode::Compose(c) => c.backends.clone(),
+            _ => panic!("no editor"),
+        };
+        assert!(names.contains(&"claude".into()) && names.contains(&"mine".into()));
+        press(&mut app, KeyCode::Tab);
+        let chosen = |app: &App| match &app.mode {
+            Mode::Compose(c) => c.chosen_names(),
+            _ => vec![],
+        };
+        assert_eq!(chosen(&app).len(), 1);
+        assert_ne!(chosen(&app), ["claude"]);
+        app.compose_chips = vec![(Rect::new(10, 5, 8, 1), 0)];
+        app.update(Msg::Term(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert!(
+            chosen(&app).contains(&"claude".to_string()),
+            "clicked chip turned on"
+        );
+        assert!(chosen(&app).len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_keeps_the_prompt_as_a_draft() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "@nope do a thing");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.draft.as_deref(), Some("@nope do a thing"));
+        assert!(app.agents.is_empty());
+    }
+
+    fn external(id: &str, backend: &str, state: State, branch: Option<&str>) -> Agent {
+        let origin = Origin {
+            item_id: String::new(),
+            repo: "a".into(),
+            repo_full: "o/a".into(),
+            number: 0,
+            is_pr: false,
+            url: String::new(),
+        };
+        let mut a = Agent::new(
+            id.into(),
+            backend.into(),
+            "an outside session".into(),
+            origin,
+            "".into(),
+            50,
+        );
+        a.state = state;
+        a.external = true;
+        a.branch = branch.map(str::to_string);
+        a
+    }
+
+    #[tokio::test]
+    async fn imported_sessions_replace_the_previous_import_and_keep_pane_runs() {
+        let mut app = app_with_agents();
+        app.on_sessions(
+            vec![external("claude:1", "claude", State::Done, None)],
+            vec![],
+        );
+        assert_eq!(app.agents.len(), 4);
+        app.on_sessions(
+            vec![
+                external("codex:2", "codex", State::Running, None),
+                external("pi:3", "pi", State::NeedsInput, None),
+            ],
+            vec![],
+        );
+        let ids: Vec<&str> = app.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["n1", "r2", "d3", "codex:2", "pi:3"]);
+        assert_eq!(app.agent_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_session_on_a_prs_branch_shows_up_on_that_pr() {
+        let mut app = loaded_app();
+        app.prs.iter_mut().find(|p| p.id == "a2").unwrap().head = "feat/x".into();
+        app.on_sessions(
+            vec![
+                external("codex:1", "codex", State::Done, Some("feat/x")),
+                external("pi:2", "pi", State::Done, Some("other")),
+                external("claude:3", "claude", State::Done, None),
+            ],
+            vec![],
+        );
+        let pr = app.item_by_id("a2").unwrap().clone();
+        let on: Vec<&str> = app.agents_for(&pr).iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(on, ["codex:1"]);
+        let linked = app.agents.iter().find(|a| a.id == "codex:1").unwrap();
+        assert_eq!(
+            app.agent_primary_item(linked).map(|i| i.id.as_str()),
+            Some("a2")
+        );
+        assert_eq!(
+            app.agent_groups()[0].0,
+            crate::agents::Group::Ready,
+            "a finished session on an open PR is ready for review"
+        );
+        let unlinked = app.agents.iter().find(|a| a.id == "claude:3").unwrap();
+        assert!(app.agent_primary_item(unlinked).is_none());
+        app.prs.iter_mut().find(|p| p.id == "a2").unwrap().gone = Some("MERGED".into());
+        let linked = app.agents.iter().find(|a| a.id == "codex:1").unwrap();
+        assert!(
+            app.agent_primary_item(linked).is_none(),
+            "a merged PR is not followed"
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_from_other_repos_do_not_match_by_branch_name() {
+        let mut app = loaded_app();
+        app.prs.iter_mut().find(|p| p.id == "b3").unwrap().head = "feat/x".into();
+        app.on_sessions(
+            vec![external("pi:1", "pi", State::Done, Some("feat/x"))],
+            vec![],
+        );
+        let pr = app.item_by_id("b3").unwrap().clone();
+        assert!(
+            app.agents_for(&pr).is_empty(),
+            "the session is in o/a, the PR in o/b"
+        );
+    }
+
+    #[tokio::test]
+    async fn imported_sessions_can_be_messaged_but_not_stopped_and_can_be_dismissed() {
+        let mut app = loaded_app();
+        let mut waiting = external("claude:1", "claude", State::NeedsInput, None);
+        waiting.session = Some("sess-1".into());
+        app.on_sessions(
+            vec![
+                waiting,
+                external("codex:2", "codex", State::Running, None),
+                external("pi:3", "pi", State::Done, None),
+            ],
+            vec![],
+        );
+        press(&mut app, KeyCode::Char('2'));
+        app.agent_sel = Some("claude:1".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.mode, Mode::Compose(c) if c.target == Target::Message("claude:1".into())),
+            "a waiting session can be answered"
+        );
+        press(&mut app, KeyCode::Esc);
+        app.agent_sel = Some("codex:2".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("still working")));
+        press(&mut app, KeyCode::Char('x'));
+        assert!(
+            matches!(app.mode, Mode::Normal),
+            "no stop prompt for a session pane did not start"
+        );
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("stop it in codex")));
+        app.agent_sel = Some("pi:3".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.text.contains("no id")),
+            "a session without an id cannot be messaged"
+        );
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.agents.iter().find(|a| a.id == "pi:3").unwrap().archived);
+        app.on_sessions(vec![external("pi:3", "pi", State::Done, None)], vec![]);
+        assert!(
+            app.agents.iter().find(|a| a.id == "pi:3").unwrap().archived,
+            "a dismissed session stays dismissed across imports"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_import_error_is_shown_once_until_it_changes() {
+        let mut app = loaded_app();
+        app.on_sessions(vec![], vec!["claude agents failed: boom".into()]);
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+        app.status = None;
+        app.on_sessions(vec![], vec!["claude agents failed: boom".into()]);
+        assert!(
+            app.status.is_none(),
+            "the same error is not repeated every refresh"
+        );
+        app.on_sessions(vec![], vec!["claude agents failed: other".into()]);
+        assert!(app.status.is_some());
+        app.on_sessions(vec![], vec![]);
+        app.on_sessions(vec![], vec!["claude agents failed: boom".into()]);
+        assert!(
+            app.status.is_some(),
+            "it is reported again after a clean import"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_vanishes_clears_the_selection() {
+        let mut app = loaded_app();
+        app.on_sessions(vec![external("pi:1", "pi", State::Done, None)], vec![]);
+        app.agent_sel = Some("pi:1".into());
+        app.on_sessions(vec![], vec![]);
+        assert!(app.agent_sel.is_none());
+    }
+
+    #[tokio::test]
+    async fn enter_in_the_all_columns_messages_that_agent_and_names_it() {
+        let mut app = app_with_agents();
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Enter);
+        let title = match &app.mode {
+            Mode::Compose(c) => c.title.clone(),
+            _ => panic!("no editor"),
+        };
+        assert!(
+            title.starts_with("Answer claude"),
+            "n1 needs input: {title}"
+        );
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        let title = match &app.mode {
+            Mode::Compose(c) => c.title.clone(),
+            _ => panic!("no editor"),
+        };
+        assert!(title.starts_with("Message claude"), "d3 is done: {title}");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal), "r2 is still running");
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.error && s.text.contains("still working")));
+    }
+
+    #[tokio::test]
+    async fn enter_on_a_pr_with_an_agent_messages_it_instead_of_starting_another() {
+        let mut app = app_with_agents();
+        app.select(Some("a1".into()));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::Message("n1".into())));
+        press(&mut app, KeyCode::Esc);
+        app.select(Some("b3".into()));
+        app.agents.retain(|a| a.origin.item_id != "b3");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(&app.mode, Mode::Compose(c) if c.target == Target::New));
+    }
+
+    #[tokio::test]
+    async fn s_never_starts_a_new_agent() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
+    }
+
+    #[tokio::test]
+    async fn a_message_to_a_session_pane_did_not_start_resumes_it_in_its_directory() {
+        let (mut app, mut rx) = no_checkout_app();
+        let dir = std::env::temp_dir().join(format!("pane-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.cfg.agents.insert(
+            "mine".into(),
+            crate::config::AgentCmd {
+                command: vec!["true".into()],
+                resume: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo \"got $0 $1 in $(pwd)\"".into(),
+                    "{session}".into(),
+                    "{prompt}".into(),
+                ]),
+            },
+        );
+        let mut ext = external("mine:s1", "mine", State::Done, None);
+        ext.session = Some("s1".into());
+        ext.cwd = Some(dir.clone());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('2'));
+        app.agent_sel = Some("mine:s1".into());
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "hello");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        let run = app.agents.iter().find(|a| !a.external).unwrap().clone();
+        assert_eq!(run.prompt, "↩ hello");
+        assert!(!run.transient);
+        loop {
+            match rx.recv().await.expect("a message") {
+                Msg::AgentDone(id, r) => {
+                    app.update(Msg::AgentDone(id, r));
+                    break;
+                }
+                other => {
+                    app.update(other);
+                }
+            }
+        }
+        let run = app.agents.iter().find(|a| !a.external).unwrap();
+        assert_eq!(run.state, State::Done);
+        let log = std::fs::read_to_string(&run.log).unwrap();
+        let canonical = dir.canonicalize().unwrap();
+        assert!(log.contains("got s1 hello"), "{log}");
+        assert!(
+            log.contains(canonical.to_str().unwrap()),
+            "ran in the session's directory: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_hand_over_message_leaves_no_run_behind() {
+        let (mut app, mut rx) = no_checkout_app();
+        let dir = std::env::temp_dir().join(format!("pane-handover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.cfg.agents.insert(
+            "mine".into(),
+            crate::config::AgentCmd {
+                command: vec!["true".into()],
+                resume: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "echo started".into(),
+                    "--bg".into(),
+                ]),
+            },
+        );
+        let mut ext = external("mine:s2", "mine", State::NeedsInput, None);
+        ext.session = Some("s2".into());
+        ext.cwd = Some(dir.clone());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('2'));
+        app.agent_sel = Some("mine:s2".into());
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "go on");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.agents.iter().any(|a| a.transient));
+        loop {
+            match rx.recv().await.expect("a message") {
+                Msg::AgentDone(id, r) => {
+                    app.update(Msg::AgentDone(id, r));
+                    break;
+                }
+                other => {
+                    app.update(other);
+                }
+            }
+        }
+        assert!(app
+            .agents
+            .iter()
+            .filter(|a| !a.external)
+            .all(|a| a.archived));
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("sent to mine")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn hosted_config(spawn: &str, resume: Option<&[&str]>) -> Config {
+        let mut c = Config {
+            repo_roots: vec![],
+            ..Config::default()
+        };
+        c.sources.insert(
+            "runs".into(),
+            crate::config::SourceCmd {
+                command: vec!["true".into()],
+                backend: Some("hosted".into()),
+                spawn: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    spawn.into(),
+                    "{repo}".into(),
+                    "{number}".into(),
+                    "{branch}".into(),
+                    "{prompt}".into(),
+                ]),
+                resume: resume.map(|r| r.iter().map(|s| s.to_string()).collect()),
+            },
+        );
+        c
+    }
+
+    async fn drain_until_done(app: &mut App, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>) {
+        loop {
+            match rx.recv().await.expect("a message") {
+                Msg::AgentDone(id, r) => {
+                    app.update(Msg::AgentDone(id, r));
+                    return;
+                }
+                other => {
+                    app.update(other);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_with_spawn_is_offered_and_starts_runs_without_a_local_checkout() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            hosted_config("echo \"repo=$0 num=$1 branch=$2\"; echo \"$3\"", None),
+            tx,
+            Arc::new(Notify::new()),
+        );
+        app.update(Msg::List(Ok(Snapshot {
+            prs: vec![item("a", 1, 1), item("a", 2, 2)],
+            issues: vec![],
+            rate_remaining: None,
+        })));
+        assert!(app.installed_backends().contains(&"hosted".to_string()));
+        assert!(app.cfg.is_remote("hosted"));
+        let n = app.start_agents("fix the flaky test".into(), vec!["hosted".into()]);
+        assert_eq!(n, 1);
+        assert!(app.agents[0].transient, "the source lists its own runs");
+        drain_until_done(&mut app, &mut rx).await;
+        let a = &app.agents[0];
+        assert_eq!(a.state, State::Done, "{:?}", a.error);
+        assert!(
+            a.archived,
+            "the pane record is hidden once the source can show it"
+        );
+        let log = std::fs::read_to_string(&a.log).unwrap();
+        assert!(log.contains("repo=o/a num=2"), "{log}");
+        assert!(log.contains("Task: fix the flaky test"), "{log}");
+        assert!(
+            !log.contains("worktree"),
+            "no local checkout instructions: {log}"
+        );
+        assert!(app
+            .status
+            .as_ref()
+            .is_some_and(|s| s.text.contains("sent to hosted")));
+    }
+
+    #[tokio::test]
+    async fn messaging_a_run_on_a_source_without_resume_submits_a_follow_up() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            hosted_config("echo \"repo=$0 branch=$2\"; echo \"$3\"", None),
+            tx,
+            Arc::new(Notify::new()),
+        );
+        let mut ext = external("hosted:r1", "hosted", State::Done, Some("feat/x"));
+        ext.origin.repo_full = "o/api".into();
+        ext.prompt = "add rate limiting".into();
+        ext.summary = Some("Added a limiter; which window do you want?".into());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('2'));
+        app.agent_sel = Some("hosted:r1".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.mode, Mode::Compose(_)),
+            "a source with spawn can be messaged"
+        );
+        type_text(&mut app, "use a 60s window");
+        press(&mut app, KeyCode::Enter);
+        drain_until_done(&mut app, &mut rx).await;
+        let run = app.agents.iter().find(|a| !a.external).unwrap();
+        assert!(run.archived && run.transient);
+        let log = std::fs::read_to_string(&run.log).unwrap();
+        assert!(log.contains("repo=o/api branch=feat/x"), "{log}");
+        assert!(log.contains("Earlier task: add rate limiting"), "{log}");
+        assert!(log.contains("Its last report:\nAdded a limiter"), "{log}");
+        assert!(log.contains("My message: use a 60s window"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_source_with_a_resume_command_is_resumed_without_a_directory() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            hosted_config(
+                "echo spawned",
+                Some(&[
+                    "sh",
+                    "-c",
+                    "echo \"resumed $0: $1\"",
+                    "{session}",
+                    "{prompt}",
+                ]),
+            ),
+            tx,
+            Arc::new(Notify::new()),
+        );
+        let mut ext = external("hosted:r9", "hosted", State::NeedsInput, None);
+        ext.session = Some("r9".into());
+        ext.cwd = Some(std::path::PathBuf::new());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('2'));
+        app.agent_sel = Some("hosted:r9".into());
+        press(&mut app, KeyCode::Enter);
+        type_text(&mut app, "yes");
+        press(&mut app, KeyCode::Enter);
+        drain_until_done(&mut app, &mut rx).await;
+        let run = app.agents.iter().find(|a| !a.external).unwrap();
+        let log = std::fs::read_to_string(&run.log).unwrap();
+        assert!(log.contains("resumed r9: yes"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_resume_command_explains_what_to_configure() {
+        let mut app = loaded_app();
+        let mut ext = external("mine:s3", "mine", State::Done, None);
+        ext.session = Some("s3".into());
+        app.on_sessions(vec![ext], vec![]);
+        press(&mut app, KeyCode::Char('2'));
+        app.agent_sel = Some("mine:s3".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Normal));
+        let t = app.status.as_ref().unwrap().text.clone();
+        assert!(
+            t.contains("resume = [...]") && t.contains("agents.mine"),
+            "{t}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_agents_filter_narrows_the_column_and_leaves_the_list_alone() {
+        let mut app = app_with_agents();
+        app.agents[0].prompt = "migrate the billing tables".into();
+        app.agents[0].report = Some("which schema?".into());
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "billing");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.visible_agent_ids(), ["n1"]);
+        assert_eq!(app.agent_sel.as_deref(), Some("n1"));
+        assert!(app.filters[1].is_empty(), "the PR list filter is separate");
+        assert_eq!(app.active_filter(), "billing");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.agent_filter.is_empty());
+        assert_eq!(app.visible_agent_ids().len(), 3);
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.active_filter(), "");
+    }
+
+    #[tokio::test]
+    async fn t_without_open_threads_does_nothing() {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('t'));
         assert!(matches!(app.mode, Mode::Normal));
@@ -1727,7 +3536,7 @@ mod tests {
         press(&mut app, KeyCode::Char('J'));
         assert_eq!(app.selected.as_deref(), Some("a2"));
         press(&mut app, KeyCode::Char('R'));
-        assert!(matches!(app.mode, Mode::Claude));
+        assert!(matches!(app.mode, Mode::Compose(_)));
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('M'));
         assert!(matches!(app.mode, Mode::Confirm(Op::Merge(_))));
@@ -1738,7 +3547,7 @@ mod tests {
         let mut app = loaded_app();
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Char('A'));
-        assert_eq!(app.filter, "A");
+        assert_eq!(app.filters[1], "A");
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('c'));
         press(&mut app, KeyCode::Char('Q'));
@@ -1758,6 +3567,15 @@ mod tests {
         press(&mut app, KeyCode::Char('n'));
         press(&mut app, KeyCode::Char('c'));
         assert!(matches!(app.mode, Mode::Comment));
+        app.mode = Mode::Normal;
+        let before = app.issue_view;
+        press(&mut app, KeyCode::Char('v'));
+        assert_ne!(app.issue_view, before, "v changes the issues view");
+        press(&mut app, KeyCode::Char('e'));
+        assert!(
+            matches!(app.mode, Mode::Normal),
+            "e renames agents only; elsewhere it does nothing"
+        );
     }
 
     #[tokio::test]
@@ -1813,7 +3631,7 @@ mod tests {
     async fn stacked_prs_nest_and_navigation_follows_the_tree() {
         let mut app = stacked_app();
         let rows: Vec<(u64, String)> = app
-            .visible_rows()
+            .visible_rows_of(Tab::Prs)
             .into_iter()
             .map(|(i, p)| (i.number, p))
             .collect();
@@ -1836,14 +3654,14 @@ mod tests {
     #[tokio::test]
     async fn filtering_out_the_base_pr_promotes_its_children() {
         let mut app = stacked_app();
-        app.filter = "title 2".into();
-        let rows = app.visible_rows();
+        app.filters[1] = "title 2".into();
+        let rows = app.visible_rows_of(Tab::Prs);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, "");
-        app.filter = "title".into();
+        app.filters[1] = "title".into();
         app.mine = true;
         app.viewer = Some("nobody".into());
-        assert!(app.visible_rows().is_empty());
+        assert!(app.visible_rows_of(Tab::Prs).is_empty());
     }
 
     fn rabbit_app(unresolved: usize) -> App {
@@ -1862,13 +3680,13 @@ mod tests {
     async fn t_opens_the_coderabbit_prompt_when_threads_are_open() {
         let mut app = rabbit_app(2);
         press(&mut app, KeyCode::Char('t'));
-        assert!(matches!(app.mode, Mode::Claude));
-        assert_eq!(app.input, Config::default().coderabbit_prompt);
-        assert!(app.input.contains("CodeRabbit"));
+        assert!(matches!(app.mode, Mode::Compose(_)));
+        assert_eq!(compose_text(&app), Config::default().coderabbit_prompt);
+        assert!(compose_text(&app).contains("CodeRabbit"));
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('R'));
         assert_eq!(
-            app.input,
+            compose_text(&app),
             Config::default().claude_prompt,
             "r keeps its own prompt"
         );
@@ -1889,7 +3707,7 @@ mod tests {
     #[tokio::test]
     async fn t_is_pr_only_and_ignores_merged_items() {
         let mut app = rabbit_app(1);
-        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('1'));
         press(&mut app, KeyCode::Char('t'));
         assert!(matches!(app.mode, Mode::Normal));
 
@@ -1905,7 +3723,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coderabbit_runs_share_the_one_run_per_pr_slot() {
+    async fn coderabbit_runs_share_the_one_run_per_item_slot() {
         let (mut app, _rx) = no_checkout_app();
         app.prs[0].rabbit = Some(crate::gh::Rabbit {
             unresolved: 1,
@@ -1913,15 +3731,16 @@ mod tests {
             capped: false,
         });
         app.prs[1].rabbit = app.prs[0].rabbit;
-        app.start_claude("repair".into());
-        assert!(app.is_busy("a2"));
+        start(&mut app, "repair");
+        assert!(busy(&app, "a2"));
         press(&mut app, KeyCode::Char('t'));
         assert!(
-            matches!(app.mode, Mode::Claude),
+            matches!(app.mode, Mode::Compose(_)),
             "the editor can open while busy"
         );
-        app.start_claude(Config::default().coderabbit_prompt);
-        assert_eq!(app.runs["a2"].prompt, "repair", "a second run is refused");
+        start(&mut app, &Config::default().coderabbit_prompt);
+        assert_eq!(app.agents.len(), 1, "a second run is refused");
+        assert_eq!(app.agents[0].prompt, "repair");
         assert!(app.status.as_ref().is_some_and(|s| s.error));
     }
 
@@ -2213,7 +4032,7 @@ mod tests {
         assert!(app.ghost_selected());
         assert_eq!(app.selected_item().unwrap().gone.as_deref(), Some("MERGED"));
         assert_eq!(
-            app.visible().len(),
+            app.visible_of(Tab::Prs).len(),
             3,
             "still on screen until you move off it"
         );
@@ -2321,31 +4140,8 @@ mod tests {
         assert!(app.prs.iter().any(|p| p.id == "a1" && p.gone.is_none()));
     }
 
-    fn running_claude() -> ClaudeRun {
-        ClaudeRun {
-            repo: "a".into(),
-            repo_full: "o/a".into(),
-            number: 1,
-            prompt: "p".into(),
-            started: Instant::now(),
-            finished: None,
-            state: RunState::Running,
-            log: "/tmp/x.log".into(),
-            kept_worktree: None,
-            summary: None,
-        }
-    }
-
-    fn outcome(code: i32) -> claude::Outcome {
-        claude::Outcome {
-            code,
-            summary: Some("pushed a fix".into()),
-            kept_worktree: None,
-        }
-    }
-
     #[tokio::test]
-    async fn a_finished_claude_run_marks_that_prs_details_stale_even_when_not_selected() {
+    async fn a_finished_agent_marks_that_items_details_stale_even_when_not_selected() {
         for code in [0, 2] {
             let mut app = app_with_cached_detail();
             let selected = app.selected.clone().unwrap();
@@ -2353,10 +4149,11 @@ mod tests {
             app.details.insert(other.clone(), detail_for());
             app.diffs
                 .insert(other.clone(), (Instant::now(), String::new()));
-            app.runs.insert(other.clone(), running_claude());
+            app.agents
+                .push(running_agent("r1", &other, "/tmp/none.log".into()));
             assert_ne!(selected, other);
 
-            app.update(Msg::ClaudeDone(other.clone(), Ok(outcome(code))));
+            app.update(Msg::AgentDone("r1".into(), Ok(outcome(code))));
             assert!(
                 app.details[&other].fetched.elapsed() > DETAIL_STALE,
                 "exit {code}: checks must be refetched, not shown from before the push"
@@ -2370,11 +4167,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claude_run_that_could_not_start_changes_nothing() {
+    async fn an_agent_that_could_not_start_changes_nothing() {
         let mut app = app_with_cached_detail();
         let id = app.selected.clone().unwrap();
-        app.runs.insert(id.clone(), running_claude());
-        app.update(Msg::ClaudeDone(id.clone(), Err("no local clone".into())));
+        app.agents
+            .push(running_agent("r1", &id, "/tmp/none.log".into()));
+        app.update(Msg::AgentDone("r1".into(), Err("no local clone".into())));
         assert!(app.details[&id].fetched.elapsed() <= DETAIL_STALE);
     }
 
@@ -2436,7 +4234,7 @@ mod tests {
         let mut app = merge_app(vec![parent, child.clone()], Config::default());
         assert_eq!(app.merge_block_reason(&child), None, "parent PR is open");
 
-        // the parent merges (locally known): its branch no longer has an open PR
+        // the parent merges (locally known): its branch has no open PR left
         let pid = app.prs.iter().find(|p| p.number == 1).unwrap().id.clone();
         app.prs.iter_mut().find(|p| p.id == pid).unwrap().gone = Some("MERGED".into());
         let reason = app.merge_block_reason(&child).unwrap();
@@ -2575,5 +4373,229 @@ mod tests {
             Ok("done".into()),
         ));
         assert!(app.selected_item().unwrap().draft);
+    }
+
+    #[tokio::test]
+    async fn e_renames_the_selected_agent_and_an_empty_name_resets_it() {
+        let mut app = app_with_agents();
+        app.set_pane(Pane::Agents);
+        let id = app.selected_agent().unwrap().id.clone();
+        let original = app.selected_agent().unwrap().headline();
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(app.mode, Mode::Rename(_)));
+        for c in "Fix login".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_agent().unwrap().headline(), "Fix login");
+        assert_eq!(app.renames.get(&id).map(String::as_str), Some("Fix login"));
+        press(&mut app, KeyCode::Char('e'));
+        while !app.input.is_empty() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.selected_agent().unwrap().headline(), original);
+    }
+
+    #[tokio::test]
+    async fn a_typed_name_beats_a_generated_one_which_beats_the_original() {
+        use crate::judgments::Outcome;
+        let mut app = app_with_agents();
+        let id = app.agents[0].id.clone();
+        let original = app.agents[0].headline();
+        let mut j = crate::app::judging::tests_support::judging();
+        j.store.put(
+            &crate::app::titles::title_key(&id),
+            "h",
+            Outcome::Text("\"Generated title.\"".into()),
+        );
+        app.judging = Some(j);
+        app.apply_titles();
+        assert_eq!(app.agents[0].headline(), "Generated title");
+        app.renames.insert(id, "Mine".into());
+        app.apply_titles();
+        assert_eq!(app.agents[0].headline(), "Mine");
+        app.renames.clear();
+        app.judging = None;
+        app.apply_titles();
+        assert_eq!(app.agents[0].headline(), original);
+    }
+
+    fn triaged(id: &str, stage: &str, priority: u8, days: i64) -> Item {
+        let mut i = linear_item(id, "", &[]);
+        i.id = id.into();
+        i.mine = false;
+        i.triage = crate::triage::Triage {
+            state: stage.into(),
+            stage: stage.into(),
+            priority,
+            assignee: String::new(),
+        };
+        i.updated_at = chrono::Utc::now() - chrono::Duration::days(days);
+        i
+    }
+
+    fn issue_ids(app: &App) -> Vec<String> {
+        app.visible_of(Tab::Issues)
+            .iter()
+            .map(|i| i.id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_attention_view_orders_by_need_and_hides_stale_issues_until_searched() {
+        let mut app = loaded_app();
+        app.issues = vec![
+            triaged("old", "backlog", 0, 90),
+            triaged("backlog", "backlog", 0, 3),
+            triaged("urgent", "started", 1, 0),
+        ];
+        assert_eq!(issue_ids(&app), ["urgent", "backlog"]);
+        assert_eq!(app.stale_hidden(), 1);
+        app.filters[0] = "is:stale".into();
+        assert_eq!(issue_ids(&app), ["old"], "searching reaches stale issues");
+        app.filters[0] = String::new();
+        press(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.issue_view, crate::triage::View::Team);
+        assert_eq!(issue_ids(&app).len(), 3, "other views show everything");
+        assert_eq!(app.stale_hidden(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_state_and_priority_views_group_in_workflow_order() {
+        let mut app = loaded_app();
+        app.issues = vec![
+            triaged("b", "backlog", 4, 1),
+            triaged("s", "started", 2, 1),
+            triaged("t", "unstarted", 1, 1),
+        ];
+        app.issue_view = crate::triage::View::State;
+        assert_eq!(issue_ids(&app), ["s", "t", "b"]);
+        let labels: Vec<String> = issue_ids(&app)
+            .iter()
+            .map(|id| app.group_info(Tab::Issues, app.item_by_id(id).unwrap()).1)
+            .collect();
+        assert_eq!(labels, ["In progress", "Todo", "Backlog"]);
+        app.issue_view = crate::triage::View::Priority;
+        assert_eq!(issue_ids(&app), ["t", "s", "b"]);
+    }
+
+    #[tokio::test]
+    async fn search_terms_narrow_the_issues_and_bad_terms_are_named() {
+        let mut app = loaded_app();
+        app.issues = vec![triaged("a", "started", 1, 1), triaged("b", "started", 3, 1)];
+        app.filters[0] = "priority:urgent".into();
+        assert_eq!(issue_ids(&app), ["a"]);
+        app.filters[0] = "priority:huge".into();
+        assert_eq!(app.filter_problems(Tab::Issues), ["priority:huge"]);
+    }
+
+    #[tokio::test]
+    async fn an_issue_with_an_agent_waiting_on_it_is_linked_and_never_stale() {
+        let mut app = loaded_app();
+        app.issues = vec![triaged("old", "backlog", 0, 90)];
+        let mut a = agent_on("w", "old", State::NeedsInput, 1);
+        a.origin.is_pr = false;
+        app.agents.push(a);
+        app.recompute_linked();
+        assert_eq!(issue_ids(&app), ["old"]);
+        app.filters[0] = "is:linked".into();
+        assert_eq!(issue_ids(&app), ["old"]);
+    }
+
+    #[tokio::test]
+    async fn an_inferred_link_shows_in_both_directions_but_never_makes_a_session_ready() {
+        let mut app = loaded_app();
+        let mut a = agent_on("guess", "unlisted", State::Done, 5);
+        a.origin.url = "https://github.com/o/none/pull/9".into();
+        app.agents.push(a);
+        app.inferred.insert(
+            "guess".into(),
+            inference::Inferred {
+                item_id: "a1".into(),
+                p: 0.82,
+            },
+        );
+        let a = app.agents.iter().find(|a| a.id == "guess").unwrap().clone();
+        let l = app.links_of_agent(&a);
+        assert_eq!(l.prs, ["a1"]);
+        assert_eq!(l.inferred, [("a1".to_string(), 82)]);
+        let pr = app.item_by_id("a1").unwrap().clone();
+        let back = app.links_of_pr(&pr);
+        assert_eq!(back.agents, ["guess"]);
+        assert_eq!(back.inferred, [("guess".to_string(), 82)]);
+        assert!(
+            app.certain_links_of_agent(&a).prs.is_empty(),
+            "a guess is not a certain link"
+        );
+        assert!(
+            app.agent_primary_item(&a).is_none(),
+            "actions need certainty"
+        );
+        assert!(app.agent_badge(&pr).is_none());
+        let groups: Vec<_> = app.agent_groups().iter().map(|(g, _)| *g).collect();
+        assert_eq!(groups, [crate::agents::Group::Done], "not Ready");
+    }
+
+    #[tokio::test]
+    async fn z_on_a_session_with_no_match_says_so() {
+        let mut app = loaded_app();
+        let a = agent_on("alone", "unlisted", State::Done, 5);
+        app.agents.push(a);
+        app.select_agent("alone".into());
+        press(&mut app, KeyCode::Char('z'));
+        let s = app.status.as_ref().unwrap();
+        assert!(s.text.contains("no open PR or issue matched"), "{}", s.text);
+    }
+
+    #[tokio::test]
+    async fn kind_searches_use_the_judged_facet() {
+        let mut app = loaded_app();
+        app.issues = vec![triaged("a", "started", 0, 1), triaged("b", "started", 0, 1)];
+        app.facets.insert("a".into(), "bug");
+        app.filters[0] = "kind:bug".into();
+        assert_eq!(issue_ids(&app), ["a"]);
+        app.filters[0] = "-kind:bug".into();
+        assert_eq!(issue_ids(&app), ["b"]);
+    }
+
+    #[tokio::test]
+    async fn old_backlog_issues_are_hidden_even_when_assigned_to_you() {
+        let mut app = loaded_app();
+        let mut old = triaged("old", "backlog", 0, 90);
+        old.mine = true;
+        let mut live = triaged("live", "started", 0, 1);
+        live.mine = true;
+        app.issues = vec![old, live];
+        assert_eq!(issue_ids(&app), ["live"]);
+        assert_eq!(app.stale_hidden(), 1);
+    }
+
+    #[tokio::test]
+    async fn minus_folds_the_selected_group_and_equals_opens_them_all() {
+        let mut app = loaded_app();
+        app.issues = vec![
+            triaged("urgent", "started", 1, 0),
+            triaged("also", "started", 1, 0),
+            triaged("later", "backlog", 4, 3),
+        ];
+        app.issue_view = crate::triage::View::State;
+        app.set_pane(Pane::Issues);
+        app.jump_to(Pane::Issues, "urgent");
+        press(&mut app, KeyCode::Char('-'));
+        assert_eq!(
+            issue_ids(&app),
+            ["later"],
+            "the In progress group is folded shut"
+        );
+        assert_eq!(
+            app.sel_issue.as_deref(),
+            Some("later"),
+            "selection moves out of it"
+        );
+        let rows = app.rows_incl_folded(Tab::Issues);
+        assert_eq!(rows.len(), 3, "its header can still be drawn");
+        press(&mut app, KeyCode::Char('='));
+        assert_eq!(issue_ids(&app).len(), 3);
     }
 }
