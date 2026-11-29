@@ -64,6 +64,38 @@ impl Default for LinearCfg {
     }
 }
 
+/// Small-model judgments that infer links, title sessions and tag issues. Turned on by having a
+/// `[judge]` table; session names, last replies and item titles, labels and states are sent to
+/// the provider.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JudgeCfg {
+    /// Only `openai` is built in.
+    pub provider: String,
+    /// Environment variable that holds the provider's API key.
+    pub api_key_env: String,
+    pub base_url: String,
+    /// Model for yes/no and pick-one questions.
+    pub decide_model: String,
+    /// Model for generated titles.
+    pub write_model: String,
+    /// Most judgments started per refresh.
+    pub max_per_cycle: usize,
+}
+
+impl Default for JudgeCfg {
+    fn default() -> Self {
+        Self {
+            provider: "openai".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            decide_model: "gpt-6-luna".into(),
+            write_model: "gpt-5.4-nano".into(),
+            max_per_cycle: 40,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -96,6 +128,8 @@ pub struct Config {
     pub sources: BTreeMap<String, SourceCmd>,
     /// Linear issues next to GitHub's; absent means off.
     pub linear: Option<LinearCfg>,
+    /// Model judgments; absent means off.
+    pub judge: Option<JudgeCfg>,
     /// Show sessions started outside pane, from Claude Code, Codex and pi.
     pub import_sessions: bool,
     /// Finished sessions older than this many days are not shown.
@@ -122,6 +156,7 @@ impl Default for Config {
                 .into(),
             sources: BTreeMap::new(),
             linear: None,
+            judge: None,
             import_sessions: true,
             import_days: 7,
             repo_roots: [

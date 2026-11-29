@@ -8,6 +8,8 @@ mod demo;
 mod detail;
 mod diff;
 mod gh;
+mod http;
+mod judge;
 mod linear;
 mod markdown;
 mod runner;

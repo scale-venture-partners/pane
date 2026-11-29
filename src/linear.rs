@@ -6,9 +6,7 @@ use crate::gh::{self, Comment, Detail, Item, Kind, Label, Source};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use std::process::Stdio;
 use std::time::Instant;
-use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// Pages of 100 read per query, so a very large team is cut off at this many issues.
@@ -54,49 +52,10 @@ pub async fn api_key(cfg: &LinearCfg) -> Result<String> {
     }
 }
 
-/// A curl config that posts `body` with the key, escaped for curl's quoted-string syntax.
-pub fn curl_config(key: &str, body: &str) -> String {
-    let q = |s: &str| {
-        let mut out = String::from("\"");
-        for c in s.chars() {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-        out
-    };
-    format!(
-        "url = {}\nheader = {}\nheader = \"Content-Type: application/json\"\nrequest = \"POST\"\ndata-binary = {}\nsilent\nshow-error\nmax-time = 30\n",
-        q(ENDPOINT),
-        q(&format!("Authorization: {key}")),
-        q(body)
-    )
-}
-
 async fn graphql(key: &str, query: &str, vars: Value) -> Result<Value> {
     let body = json!({ "query": query, "variables": vars }).to_string();
-    let mut child = Command::new("curl")
-        .args(["--config", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting curl (is it installed?)")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(curl_config(key, &body).as_bytes()).await?;
-    }
-    let out = child.wait_with_output().await?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("Linear request failed: {}", err.trim());
-    }
-    parse_response(&String::from_utf8_lossy(&out.stdout))
+    let text = crate::http::post_json("Linear", ENDPOINT, key, &body).await?;
+    parse_response(&text)
 }
 
 /// The `data` of a GraphQL response, or its first error.
@@ -521,18 +480,6 @@ mod tests {
             .to_string()
             .contains("not JSON"));
         assert!(parse_response("{}").is_err());
-    }
-
-    #[test]
-    fn the_curl_config_escapes_the_body_and_keeps_the_key_out_of_arguments() {
-        let c = curl_config("lin_key", "{\"q\":\"a \\\"b\\\"\\nc\"}");
-        assert!(c.contains("header = \"Authorization: lin_key\""));
-        assert!(
-            c.contains(r#"data-binary = "{\"q\":\"a \\\"b\\\"\\nc\"}""#),
-            "{c}"
-        );
-        assert!(c.contains("url = \"https://api.linear.app/graphql\""));
-        assert!(!c.contains('\r'));
     }
 
     #[test]
