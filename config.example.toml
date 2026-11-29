@@ -77,4 +77,4 @@ repo_roots = ["~/code", "~/src"]
 # api_key_env = "OPENAI_API_KEY"
 # decide_model = "gpt-6-luna"
 # write_model = "gpt-5.4-nano"
-# max_per_cycle = 40
+# max_queued = 40

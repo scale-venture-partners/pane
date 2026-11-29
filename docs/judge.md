@@ -17,7 +17,7 @@ table, and every answer is saved so unchanged inputs are never sent twice.
 # api_key_env = "OPENAI_API_KEY"
 # decide_model = "gpt-6-luna"    # yes/no and pick-one questions
 # write_model = "gpt-5.4-nano"   # titles
-# max_per_cycle = 40             # judgments started per refresh
+# max_queued = 40               # judgments queued or running at once
 ```
 
 The key is read from the environment variable and sent to curl on stdin, so it never appears in the
@@ -31,11 +31,13 @@ To the provider, and only when `[judge]` is present:
 
 - **Titles:** the repo, the session's first message and its latest reply, cut to about 700 and 400
   characters.
-- **Links:** the same session text, the directory and branch it ran in, and for each of up to 12
-  candidate PRs or issues its number, title and repo. Candidates are chosen locally first.
+- **Links:** the same session text, the directory name and branch it ran in, and for each of up to
+  12 candidate PRs or issues its number, title and repo. Candidates are chosen locally first.
 - **Kinds:** an issue's repo, title and label names.
 
-Nothing else leaves your machine: no diffs, comments, descriptions or credentials.
+pane adds no diffs, comments, descriptions or credentials of its own, but session text goes out as
+written: if a first message or reply contains code, a diff or a pasted secret, so does the
+request.
 
 ## Titles
 
@@ -61,10 +63,10 @@ Inferred links:
 
 `v` cycles the issues column through:
 
-- **attention** (the default): a score from what is mine, started, urgent, linked to a PR or an agent
-  waiting on you, and recently touched. Rows fall under *Needs a look*, *Active* and *Everything
-  else*. Unstarted issues untouched for 30 days that are not yours and have no link are hidden, and
-  the column title counts them.
+- **attention** (the default): a score from what is started, urgent, linked to a PR, has an agent
+  waiting on it, and was touched recently, with a small bump for yours. Rows fall under *Needs a
+  look*, *Active* and *Everything else*. Issues that are not started, have no link and were
+  untouched for 30 days are hidden, yours included, and the column title counts them.
 - **team**, **state**, **priority**, **recent**: grouped or flat, showing every issue.
 
 `/` accepts words and these terms; `-` in front of a term negates it:

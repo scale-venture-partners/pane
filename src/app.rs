@@ -4529,4 +4529,16 @@ mod tests {
         app.filters[0] = "-kind:bug".into();
         assert_eq!(issue_ids(&app), ["b"]);
     }
+
+    #[tokio::test]
+    async fn old_backlog_issues_are_hidden_even_when_assigned_to_you() {
+        let mut app = loaded_app();
+        let mut old = triaged("old", "backlog", 0, 90);
+        old.mine = true;
+        let mut live = triaged("live", "started", 0, 1);
+        live.mine = true;
+        app.issues = vec![old, live];
+        assert_eq!(issue_ids(&app), ["live"]);
+        assert_eq!(app.stale_hidden(), 1);
+    }
 }

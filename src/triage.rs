@@ -82,7 +82,7 @@ fn age_days(i: &Item, now: DateTime<Utc>) -> i64 {
 
 pub fn is_stale(i: &Item, c: &Ctx) -> bool {
     let idle = !matches!(i.triage.stage.as_str(), "started");
-    idle && !c.mine && !c.linked && !c.waiting && age_days(i, c.now) >= STALE_DAYS
+    idle && !c.linked && !c.waiting && age_days(i, c.now) >= STALE_DAYS
 }
 
 /// Higher means look sooner.
@@ -92,7 +92,7 @@ pub fn attention(i: &Item, c: &Ctx) -> i32 {
         s += 50;
     }
     if c.mine {
-        s += 40;
+        s += 10;
     }
     s += match i.triage.stage.as_str() {
         "started" => 30,
@@ -341,17 +341,20 @@ mod tests {
     #[test]
     fn started_urgent_recent_work_outranks_an_old_backlog_item() {
         let hot = attention(&item("started", 1, 0), &ctx(true, true));
-        let cold = attention(&item("backlog", 0, 90), &ctx(false, false));
+        let cold = attention(&item("backlog", 0, 90), &ctx(true, false));
         assert!(hot >= 60 && cold < 30, "{hot} {cold}");
         assert_eq!(band(hot).0, 0);
         assert_eq!(band(cold).0, 2);
     }
 
     #[test]
-    fn only_idle_unowned_unlinked_old_items_are_stale() {
+    fn only_idle_unlinked_old_items_are_stale() {
         let old = item("backlog", 0, 60);
         assert!(is_stale(&old, &ctx(false, false)));
-        assert!(!is_stale(&old, &ctx(true, false)), "mine is never stale");
+        assert!(
+            is_stale(&old, &ctx(true, false)),
+            "an old backlog item of mine is stale"
+        );
         assert!(!is_stale(&old, &ctx(false, true)), "linked is never stale");
         assert!(!is_stale(&item("started", 0, 60), &ctx(false, false)));
         assert!(!is_stale(&item("backlog", 0, 3), &ctx(false, false)));

@@ -79,8 +79,8 @@ pub struct JudgeCfg {
     pub decide_model: String,
     /// Model for generated titles.
     pub write_model: String,
-    /// Most judgments started per refresh.
-    pub max_per_cycle: usize,
+    /// Most judgments queued or running at once; the rest wait for the next batch.
+    pub max_queued: usize,
 }
 
 impl Default for JudgeCfg {
@@ -91,7 +91,7 @@ impl Default for JudgeCfg {
             base_url: "https://api.openai.com/v1".into(),
             decide_model: "gpt-6-luna".into(),
             write_model: "gpt-5.4-nano".into(),
-            max_per_cycle: 40,
+            max_queued: 40,
         }
     }
 }

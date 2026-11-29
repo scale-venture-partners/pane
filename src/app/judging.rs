@@ -20,7 +20,7 @@ pub struct Judging {
     pub store: Store,
     inflight: HashSet<String>,
     failed: HashMap<String, (String, Instant)>,
-    max_per_cycle: usize,
+    max_queued: usize,
     pub usage: Usage,
     pub calls: u64,
     error: Option<String>,
@@ -34,7 +34,7 @@ impl Judging {
             store,
             inflight: HashSet::new(),
             failed: HashMap::new(),
-            max_per_cycle: cfg.max_per_cycle,
+            max_queued: cfg.max_queued,
             usage: Usage::default(),
             calls: 0,
             error: None,
@@ -42,11 +42,11 @@ impl Judging {
     }
 
     /// The jobs worth sending now: not cached for these inputs, not running, not recently failed,
-    /// and at most `max_per_cycle` of them. They are marked as running.
+    /// and no more than `max_queued` queued or running in all. They are marked as running.
     pub fn plan(&mut self, jobs: Vec<Job>, now: Instant) -> Vec<Job> {
         let mut out = Vec::new();
         for j in jobs {
-            if out.len() >= self.max_per_cycle {
+            if self.inflight.len() >= self.max_queued {
                 break;
             }
             if self.store.get(&j.key, &j.hash).is_some() || self.inflight.contains(&j.key) {
@@ -170,7 +170,7 @@ mod tests {
         std::env::set_var("PANE_TEST_KEY", "x");
         let cfg = JudgeCfg {
             api_key_env: "PANE_TEST_KEY".into(),
-            max_per_cycle: max,
+            max_queued: max,
             ..JudgeCfg::default()
         };
         Judging::new(Provider::from_config(&cfg).unwrap(), Store::default(), &cfg)
