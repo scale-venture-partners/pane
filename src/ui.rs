@@ -586,36 +586,48 @@ fn linked_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     }
     let (now, spinner) = (agents::now_secs(), app.spinner());
     let label = |s: &str| Span::styled(format!(" {s:<6}"), DIM);
+    let guess = |id: &str| {
+        l.inferred
+            .iter()
+            .find(|(g, _)| g == id)
+            .map(|(_, p)| Span::styled(format!("  inferred {p}%"), Style::new().fg(DIM).italic()))
+    };
     let mut out = vec![detail::section("Linked", vec![], width)];
     for id in &l.issues {
         if let Some(i) = app.item_by_id(id) {
-            out.push(Line::from(vec![
+            let mut spans = vec![
                 label("Issue"),
                 Span::styled(format!("{} ", i.short()), Color::Blue),
-                Span::raw(truncate(&one_line(&i.title, 200), width.saturating_sub(18))),
-            ]));
+                Span::raw(truncate(&one_line(&i.title, 200), width.saturating_sub(30))),
+            ];
+            spans.extend(guess(id));
+            out.push(Line::from(spans));
         }
     }
     for id in &l.agents {
         if let Some(a) = app.agents.iter().find(|a| &a.id == id) {
             let (glyph, color) = state_mark(a, spinner);
-            out.push(Line::from(vec![
+            let mut spans = vec![
                 label("Agent"),
                 Span::styled(format!("{glyph} "), color),
                 Span::styled(format!("{} ", backend_tag(&a.backend)), DIM),
-                Span::raw(truncate(&a.headline(), width.saturating_sub(20))),
+                Span::raw(truncate(&a.headline(), width.saturating_sub(32))),
                 Span::styled(format!("  {}", short_age(a.age_secs(now))), DIM),
-            ]));
+            ];
+            spans.extend(guess(id));
+            out.push(Line::from(spans));
         }
     }
     for id in &l.prs {
         if let Some(p) = app.item_by_id(id) {
-            out.push(Line::from(vec![
+            let mut spans = vec![
                 label("PR"),
                 ci_span(p.ci),
                 Span::styled(format!(" {}#{} ", p.repo, p.number), Color::Blue),
-                Span::raw(truncate(&one_line(&p.title, 200), width.saturating_sub(22))),
-            ]));
+                Span::raw(truncate(&one_line(&p.title, 200), width.saturating_sub(34))),
+            ];
+            spans.extend(guess(id));
+            out.push(Line::from(spans));
         }
     }
     out.push(Line::raw(""));

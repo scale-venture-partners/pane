@@ -1,4 +1,5 @@
 mod dispatch;
+mod inference;
 mod judging;
 pub mod nav;
 mod titles;
@@ -170,6 +171,8 @@ pub struct App {
     import_error: Option<String>,
     linear_error: Option<String>,
     judging: Option<judging::Judging>,
+    /// Sessions a model matched to a PR or issue, by agent id.
+    inferred: HashMap<String, inference::Inferred>,
     /// How the issues column groups and orders its rows.
     pub issue_view: crate::triage::View,
     /// Items that have a link, or an agent waiting on them; see `recompute_linked`.
@@ -278,6 +281,7 @@ impl App {
             import_error: None,
             linear_error: None,
             judging: None,
+            inferred: HashMap::new(),
             issue_view: crate::triage::View::default(),
             linked_ids: HashSet::new(),
             waiting_ids: HashSet::new(),
@@ -680,6 +684,7 @@ impl App {
         }
         if relinks {
             self.recompute_linked();
+            self.refresh_inferred();
         }
         !tick || self.tick_needs_redraw()
     }
@@ -4462,5 +4467,50 @@ mod tests {
         assert_eq!(issue_ids(&app), ["old"]);
         app.filters[0] = "is:linked".into();
         assert_eq!(issue_ids(&app), ["old"]);
+    }
+
+    #[tokio::test]
+    async fn an_inferred_link_shows_in_both_directions_but_never_makes_a_session_ready() {
+        let mut app = loaded_app();
+        let mut a = agent_on("guess", "unlisted", State::Done, 5);
+        a.origin.url = "https://github.com/o/none/pull/9".into();
+        app.agents.push(a);
+        app.inferred.insert(
+            "guess".into(),
+            inference::Inferred {
+                item_id: "a1".into(),
+                p: 0.82,
+            },
+        );
+        let a = app.agents.iter().find(|a| a.id == "guess").unwrap().clone();
+        let l = app.links_of_agent(&a);
+        assert_eq!(l.prs, ["a1"]);
+        assert_eq!(l.inferred, [("a1".to_string(), 82)]);
+        let pr = app.item_by_id("a1").unwrap().clone();
+        let back = app.links_of_pr(&pr);
+        assert_eq!(back.agents, ["guess"]);
+        assert_eq!(back.inferred, [("guess".to_string(), 82)]);
+        assert!(
+            app.certain_links_of_agent(&a).prs.is_empty(),
+            "a guess is not a certain link"
+        );
+        assert!(
+            app.agent_primary_item(&a).is_none(),
+            "actions need certainty"
+        );
+        assert!(app.agent_badge(&pr).is_none());
+        let groups: Vec<_> = app.agent_groups().iter().map(|(g, _)| *g).collect();
+        assert_eq!(groups, [crate::agents::Group::Done], "not Ready");
+    }
+
+    #[tokio::test]
+    async fn z_on_a_session_with_no_match_says_so() {
+        let mut app = loaded_app();
+        let a = agent_on("alone", "unlisted", State::Done, 5);
+        app.agents.push(a);
+        app.select_agent("alone".into());
+        press(&mut app, KeyCode::Char('z'));
+        let s = app.status.as_ref().unwrap();
+        assert!(s.text.contains("no open PR or issue matched"), "{}", s.text);
     }
 }

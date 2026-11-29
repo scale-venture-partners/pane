@@ -98,7 +98,7 @@ impl App {
 
     /// The PR (else issue) an agent is about, for actions taken from the agents column.
     pub fn agent_primary_item(&self, a: &Agent) -> Option<&Item> {
-        let links = self.links_of_agent(a);
+        let links = self.certain_links_of_agent(a);
         links
             .prs
             .first()

@@ -19,6 +19,9 @@ pub struct Links {
     pub issues: Vec<String>,
     pub agents: Vec<String>,
     pub prs: Vec<String>,
+    /// Ids in the lists above that a model matched, with the percent it was sure; the rest are
+    /// certain.
+    pub inferred: Vec<(String, u8)>,
 }
 
 /// The chain a focus shows: one issue, agent or PR and everything linked to it.
@@ -110,7 +113,7 @@ impl App {
         let mut linked = HashSet::new();
         let mut waiting = HashSet::new();
         for a in self.agents.iter().filter(|a| !a.archived) {
-            let l = self.links_of_agent(a);
+            let l = self.certain_links_of_agent(a);
             for id in l.issues.iter().chain(&l.prs) {
                 linked.insert(id.clone());
                 if a.state == crate::agents::State::NeedsInput {
@@ -435,6 +438,7 @@ impl App {
             self.set_status("select an issue, agent or PR to focus on", true);
             return;
         };
+        let alone = self.links == Links::default();
         let mut f = Focus {
             issues: self.links.issues.clone(),
             agents: self.links.agents.clone(),
@@ -448,6 +452,16 @@ impl App {
         }
         self.focus = Some(f);
         self.ensure_selection();
+        if alone {
+            self.set_status(
+                match subject {
+                    Pane::Issues => "no open PR or agent session matched this issue",
+                    Pane::Prs => "no issue or agent session matched this PR",
+                    _ => "no open PR or issue matched this session",
+                },
+                false,
+            );
+        }
     }
 
     /// Re-aligns the other columns to what is selected and refreshes the detail subject.
@@ -599,11 +613,34 @@ impl App {
                 }
             }
         }
-        Links {
-            issues: vec![],
-            agents: self.sorted_agents(agents),
-            prs,
+        self.with_inferred_agents(
+            Links {
+                issues: vec![],
+                agents: self.sorted_agents(agents),
+                prs,
+                inferred: vec![],
+            },
+            &issue.id,
+        )
+    }
+
+    /// Adds the sessions a model matched to this item, marked as inferred.
+    fn with_inferred_agents(&self, mut l: Links, item_id: &str) -> Links {
+        let mut guessed: Vec<(&String, &super::inference::Inferred)> = self
+            .inferred
+            .iter()
+            .filter(|(id, inf)| {
+                inf.item_id == item_id
+                    && !l.agents.contains(id)
+                    && self.agents.iter().any(|a| &a.id == *id && !a.archived)
+            })
+            .collect();
+        guessed.sort_by(|a, b| b.1.p.total_cmp(&a.1.p).then_with(|| a.0.cmp(b.0)));
+        for (id, inf) in guessed {
+            l.agents.push(id.clone());
+            l.inferred.push((id.clone(), (inf.p * 100.0).round() as u8));
         }
+        l
     }
 
     pub fn links_of_pr(&self, pr: &Item) -> Links {
@@ -612,18 +649,45 @@ impl App {
             .iter()
             .filter(|a| !a.archived && self.agent_matches(a, pr))
             .collect();
-        Links {
-            issues: self
-                .issues_of_pr(pr)
-                .into_iter()
-                .map(|i| i.id.clone())
-                .collect(),
-            agents: self.sorted_agents(agents),
-            prs: vec![],
-        }
+        self.with_inferred_agents(
+            Links {
+                issues: self
+                    .issues_of_pr(pr)
+                    .into_iter()
+                    .map(|i| i.id.clone())
+                    .collect(),
+                agents: self.sorted_agents(agents),
+                prs: vec![],
+                inferred: vec![],
+            },
+            &pr.id,
+        )
     }
 
+    /// What the session is linked to, including a match a model made.
     pub fn links_of_agent(&self, a: &Agent) -> Links {
+        let mut l = self.certain_links_of_agent(a);
+        let guess = self
+            .inferred
+            .get(&a.id)
+            .and_then(|inf| Some((self.item_by_id(&inf.item_id)?, inf.p)))
+            .filter(|(i, _)| i.gone.is_none());
+        if let Some((i, p)) = guess {
+            let list = if i.kind == Kind::Pr {
+                &mut l.prs
+            } else {
+                &mut l.issues
+            };
+            if !list.contains(&i.id) {
+                list.push(i.id.clone());
+                l.inferred.push((i.id.clone(), (p * 100.0).round() as u8));
+            }
+        }
+        l
+    }
+
+    /// What the session is linked to by something it says or did, never by a guess.
+    pub fn certain_links_of_agent(&self, a: &Agent) -> Links {
         let prs = self.prs_of_agent(a);
         let mut issues: Vec<String> = vec![];
         if !a.origin.is_pr {
@@ -644,6 +708,7 @@ impl App {
             issues,
             agents: vec![],
             prs: prs.into_iter().map(|p| p.id.clone()).collect(),
+            inferred: vec![],
         }
     }
 
