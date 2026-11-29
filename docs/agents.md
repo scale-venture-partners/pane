@@ -132,6 +132,7 @@ returns, because the source's list shows the run.
 | `Tab` `Shift+Tab` | anywhere | next / previous of issues → agents → PRs |
 | `/` | list, agents | filter the focused column; each has its own filter |
 | `<` `>` | anywhere | shrink / grow the focused column |
+| `z` | anywhere | focus: show only the selection and what is linked to it; again (or `Esc`) to widen |
 | `g` | anywhere | go to: search issues, agents and PRs; empty shows the selection's links |
 | `p` | anywhere | next agent that needs input |
 | `n` | PR, issue, agent | open the prompt editor for a new agent on the selected item |

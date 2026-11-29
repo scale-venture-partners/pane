@@ -502,7 +502,13 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(column_border(app, Pane::Agents))
         .title(Line::styled(
-            if app.attention_count() > 0 {
+            if app.focus.is_some() {
+                format!(
+                    " Agents {}/{} ",
+                    app.visible_agent_ids().len(),
+                    app.agent_count()
+                )
+            } else if app.attention_count() > 0 {
                 format!(" Agents {} ?{} ", app.agent_count(), app.attention_count())
             } else {
                 format!(" Agents {} ", app.agent_count())
@@ -547,10 +553,14 @@ fn draw_agents(f: &mut Frame, app: &mut App, area: Rect) {
     app.agent_row_ids = ids;
     if rows.is_empty() {
         f.render_widget(
-            Paragraph::new("no agents yet\n\nselect a PR or issue and press n")
-                .style(Style::new().fg(DIM))
-                .alignment(Alignment::Center)
-                .block(block),
+            Paragraph::new(if app.focus.is_some() {
+                "no agent linked\n\nz shows everything"
+            } else {
+                "no agents yet\n\nselect a PR or issue and press n"
+            })
+            .style(Style::new().fg(DIM))
+            .alignment(Alignment::Center)
+            .block(block),
             area,
         );
         return;
@@ -647,6 +657,13 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     if app.mine {
         spans.push(Span::styled("mine ", Color::Cyan));
     }
+    if let Some(f) = &app.focus {
+        spans.push(Span::styled(
+            format!(" focus: {} ", f.label),
+            Style::new().bold().fg(Color::Black).bg(Color::Cyan),
+        ));
+        spans.push(Span::styled(" z or esc shows everything ", DIM));
+    }
     if !app.active_filter().is_empty() {
         spans.push(Span::styled(
             format!("/{} ", app.active_filter()),
@@ -699,7 +716,11 @@ fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
         .border_type(BorderType::Rounded)
         .border_style(column_border(app, pane))
         .title(Line::styled(
-            format!(" {name} {open} "),
+            if app.focus.is_some() {
+                format!(" {name} {}/{open} ", app.visible_of(tab).len())
+            } else {
+                format!(" {name} {open} ")
+            },
             Style::new().bold(),
         ));
     let inner = block.inner(area);
@@ -772,10 +793,14 @@ fn draw_items(f: &mut Frame, app: &mut App, area: Rect, tab: Tab) {
             draw_loading(f, app, area, block);
         } else {
             f.render_widget(
-                Paragraph::new("nothing open")
-                    .style(Style::new().fg(DIM))
-                    .alignment(Alignment::Center)
-                    .block(block),
+                Paragraph::new(if app.focus.is_some() {
+                    "nothing linked"
+                } else {
+                    "nothing open"
+                })
+                .style(Style::new().fg(DIM))
+                .alignment(Alignment::Center)
+                .block(block),
                 area,
             );
         }
@@ -1161,7 +1186,19 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 if s.error { Color::Red } else { Color::Green },
             ),
             None => {
-                let mut p = vec![("←→", "column"), ("g", "go to"), ("o", "browser")];
+                let mut p = vec![
+                    ("←→", "column"),
+                    ("g", "go to"),
+                    (
+                        "z",
+                        if app.focus.is_some() {
+                            "unfocus"
+                        } else {
+                            "focus"
+                        },
+                    ),
+                    ("o", "browser"),
+                ];
                 let has_agent = app
                     .selected_item()
                     .is_some_and(|i| !app.agents_for(&i).is_empty());
@@ -1246,9 +1283,9 @@ fn reserve_for_status(width: u16, right: &[Span]) -> usize {
 /// Keeps as many hints as fit in `budget` columns, dropping the least important first.
 /// Importance runs: help, open, move, answer, repair, coderabbit, approve, merge, agent, then the rest.
 fn fit_hints<'a>(pairs: &[(&'a str, &'a str)], budget: usize) -> Vec<(&'a str, &'a str)> {
-    const ORDER: [&str; 20] = [
-        "?", "enter", "←→", "↑↓", "g", "tab", "r", "t", "a", "m", "n", "w", "x", "c", "p", "/",
-        "d", "]", "<>", "o",
+    const ORDER: [&str; 21] = [
+        "?", "enter", "←→", "↑↓", "g", "z", "tab", "r", "t", "a", "m", "n", "w", "x", "c", "p",
+        "/", "d", "]", "<>", "o",
     ];
     let rank = |k: &str| ORDER.iter().position(|o| *o == k).unwrap_or(ORDER.len());
     let mut by_rank: Vec<usize> = (0..pairs.len()).collect();
@@ -1356,6 +1393,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("home end", "first / last"),
         ("enter", "talk: message the agent here, or start one"),
         ("g", "go to: search issues, agents and PRs"),
+        ("z", "focus: show only what is linked to the selection"),
         ("tab", "next of issues / agents / PRs (shift: back)"),
         ("1 2 3", "jump to issues / agents / PRs"),
         ("/", "filter the focused column"),
@@ -2102,6 +2140,38 @@ mod tests {
         app.open_goto();
         let out = render(&mut app, 120, 24);
         assert!(out.contains("SCA-2101"), "go-to names it by identifier too");
+    }
+
+    #[tokio::test]
+    async fn the_focus_is_named_in_the_header_and_counts_show_what_is_hidden() {
+        let mut app = demo_app();
+        render(&mut app, 235, 40);
+        app.set_pane(Pane::Agents);
+        app.toggle_focus();
+        let out = render(&mut app, 235, 40);
+        assert!(out.contains("focus: claude"), "{out}");
+        assert!(out.contains("z or esc shows everything"));
+        assert!(out.contains("Agents 1/8"), "{out}");
+        assert!(out.contains("PRs 1/16"), "{out}");
+        assert!(out.contains("Issues 1/10"), "its Linear issue");
+        app.toggle_focus();
+        let out = render(&mut app, 235, 40);
+        assert!(!out.contains("focus:") && out.contains("PRs 16"));
+    }
+
+    #[tokio::test]
+    async fn a_focus_with_nothing_linked_in_a_column_says_so() {
+        let mut app = app_with_items();
+        let mut a = agent_for("alone", State::Done);
+        a.origin.item_id = "unlisted".into();
+        a.origin.url = "https://github.com/o/none/pull/1".into();
+        app.agents.push(a);
+        let id = app.agents[0].id.clone();
+        app.select_agent(id);
+        app.toggle_focus();
+        let out = render(&mut app, 200, 20);
+        assert!(out.contains("nothing linked"), "{out}");
+        assert!(out.contains("PRs 0/3"), "{out}");
     }
 
     #[tokio::test]

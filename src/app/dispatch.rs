@@ -165,6 +165,13 @@ impl App {
 
     /// Every word of the agents filter appears in the agent's name, report, repo or CLI.
     fn agent_passes_filter(&self, a: &Agent) -> bool {
+        if self
+            .focus
+            .as_ref()
+            .is_some_and(|f| !f.agents.contains(&a.id))
+        {
+            return false;
+        }
         if self.agent_filter.is_empty() {
             return true;
         }

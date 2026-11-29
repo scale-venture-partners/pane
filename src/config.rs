@@ -39,8 +39,11 @@ pub struct LinearCfg {
     pub api_key_env: String,
     /// A command that prints the key, used instead of the environment variable when set.
     pub api_key_cmd: Option<Vec<String>>,
-    /// Show the open issues assigned to you.
+    /// Show the open issues assigned to the owner of the API key.
     pub assigned_to_me: bool,
+    /// Also show the open issues assigned to these people, by email, which counts as yours. For
+    /// when the key belongs to a service account.
+    pub assignees: Vec<String>,
     /// Also show every open issue of these team keys (`SCA`).
     pub teams: Vec<String>,
     /// The GitHub repository (`owner/name`) agents work in for a team's issues, for issues with
@@ -54,6 +57,7 @@ impl Default for LinearCfg {
             api_key_env: "LINEAR_API_KEY".into(),
             api_key_cmd: None,
             assigned_to_me: true,
+            assignees: vec![],
             teams: vec![],
             team_repos: BTreeMap::new(),
         }
@@ -262,8 +266,11 @@ impl Config {
             if l.api_key_cmd.as_ref().is_some_and(Vec::is_empty) {
                 bail!("linear.api_key_cmd must not be empty");
             }
-            if !l.assigned_to_me && l.teams.is_empty() {
-                bail!("linear shows nothing: set assigned_to_me or list teams");
+            if !l.assigned_to_me && l.teams.is_empty() && l.assignees.is_empty() {
+                bail!("linear shows nothing: set assigned_to_me, assignees or teams");
+            }
+            if let Some(bad) = l.assignees.iter().find(|a| !a.contains('@')) {
+                bail!("linear.assignees entries are email addresses, got {bad:?}");
             }
             if let Some((team, repo)) = l.team_repos.iter().find(|(_, r)| !r.contains('/')) {
                 bail!("linear.team_repos.{team} must be owner/name, got {repo:?}");
@@ -502,5 +509,14 @@ mod tests {
         let bad: Config = toml::from_str("[linear.team_repos]\nSCA = \"api\"").unwrap();
         assert!(bad.validate().is_err());
         assert!(toml::from_str::<Config>("[linear]\nbogus = 1").is_err());
+    }
+
+    #[test]
+    fn linear_assignees_are_emails_and_count_as_something_to_show() {
+        let c: Config =
+            toml::from_str("[linear]\nassigned_to_me = false\nassignees = [\"a@b.co\"]").unwrap();
+        c.validate().unwrap();
+        let bad: Config = toml::from_str("[linear]\nassignees = [\"will\"]").unwrap();
+        assert!(bad.validate().is_err());
     }
 }

@@ -11,6 +11,8 @@ use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+/// Pages of 100 read per query, so a very large team is cut off at this many issues.
+const MAX_PAGES: usize = 10;
 const ENDPOINT: &str = "https://api.linear.app/graphql";
 /// Issue states that are over.
 const CLOSED_TYPES: [&str; 2] = ["completed", "canceled"];
@@ -211,32 +213,61 @@ pub fn parse_issue(n: &Value, cfg: &LinearCfg, mine: bool) -> Option<Item> {
     })
 }
 
-/// Open issues for the configured filters, newest activity last.
+/// Every node of an `issues` query for `filter`, over up to `MAX_PAGES` pages.
+async fn issue_pages(key: &str, filter: Value) -> Result<Vec<Value>> {
+    let q = format!(
+        "query($after:String,$filter:IssueFilter){{ issues(first:100,after:$after,filter:$filter){{ pageInfo{{hasNextPage endCursor}} nodes{{ {ISSUE_FIELDS} }} }} }}"
+    );
+    let mut out = vec![];
+    let mut after = Value::Null;
+    for _ in 0..MAX_PAGES {
+        let d = graphql(key, &q, json!({ "after": after, "filter": filter })).await?;
+        let page = d.get("issues").context("Linear sent no issues")?;
+        out.extend(page["nodes"].as_array().cloned().unwrap_or_default());
+        if page.pointer("/pageInfo/hasNextPage") != Some(&Value::Bool(true)) {
+            break;
+        }
+        after = page
+            .pointer("/pageInfo/endCursor")
+            .cloned()
+            .unwrap_or_default();
+    }
+    Ok(out)
+}
+
+/// Adds issues to `items`, marking existing ones `mine` when they appear in a "mine" list too.
+fn merge(items: &mut Vec<Item>, nodes: &[Value], cfg: &LinearCfg, mine: bool) {
+    for n in nodes {
+        if let Some(i) = parse_issue(n, cfg, mine) {
+            match items.iter_mut().find(|x| x.id == i.id) {
+                Some(old) => old.mine |= mine,
+                None => items.push(i),
+            }
+        }
+    }
+}
+
+/// Open issues for the configured filters: the key owner's, other people's by email, and teams'.
 pub async fn fetch(cfg: &LinearCfg) -> Result<Vec<Item>> {
     let key = api_key(cfg).await?;
     let open = json!({ "state": { "type": { "nin": CLOSED_TYPES } } });
     let mut items: Vec<Item> = vec![];
-    let add = |nodes: &Value, mine: bool, items: &mut Vec<Item>| {
-        for n in nodes.as_array().into_iter().flatten() {
-            if let Some(i) = parse_issue(n, cfg, mine) {
-                match items.iter_mut().find(|x| x.id == i.id) {
-                    Some(old) => old.mine |= mine,
-                    None => items.push(i),
-                }
-            }
-        }
-    };
     if cfg.assigned_to_me {
         let q = format!(
             "query($after:String,$filter:IssueFilter){{ viewer{{ assignedIssues(first:100,after:$after,filter:$filter){{ pageInfo{{hasNextPage endCursor}} nodes{{ {ISSUE_FIELDS} }} }} }} }}"
         );
         let mut after = Value::Null;
-        for _ in 0..5 {
+        for _ in 0..MAX_PAGES {
             let d = graphql(&key, &q, json!({ "after": after, "filter": open })).await?;
             let page = d
                 .pointer("/viewer/assignedIssues")
                 .context("Linear sent no assigned issues")?;
-            add(&page["nodes"], true, &mut items);
+            merge(
+                &mut items,
+                page["nodes"].as_array().map_or(&[], Vec::as_slice),
+                cfg,
+                true,
+            );
             if page.pointer("/pageInfo/hasNextPage") != Some(&Value::Bool(true)) {
                 break;
             }
@@ -246,27 +277,19 @@ pub async fn fetch(cfg: &LinearCfg) -> Result<Vec<Item>> {
                 .unwrap_or_default();
         }
     }
+    if !cfg.assignees.is_empty() {
+        let filter = json!({
+            "assignee": { "email": { "in": cfg.assignees } },
+            "state": { "type": { "nin": CLOSED_TYPES } }
+        });
+        merge(&mut items, &issue_pages(&key, filter).await?, cfg, true);
+    }
     if !cfg.teams.is_empty() {
-        let q = format!(
-            "query($after:String,$filter:IssueFilter){{ issues(first:100,after:$after,filter:$filter){{ pageInfo{{hasNextPage endCursor}} nodes{{ {ISSUE_FIELDS} }} }} }}"
-        );
         let filter = json!({
             "team": { "key": { "in": cfg.teams } },
             "state": { "type": { "nin": CLOSED_TYPES } }
         });
-        let mut after = Value::Null;
-        for _ in 0..5 {
-            let d = graphql(&key, &q, json!({ "after": after, "filter": filter })).await?;
-            let page = d.get("issues").context("Linear sent no issues")?;
-            add(&page["nodes"], false, &mut items);
-            if page.pointer("/pageInfo/hasNextPage") != Some(&Value::Bool(true)) {
-                break;
-            }
-            after = page
-                .pointer("/pageInfo/endCursor")
-                .cloned()
-                .unwrap_or_default();
-        }
+        merge(&mut items, &issue_pages(&key, filter).await?, cfg, false);
     }
     Ok(items)
 }
@@ -448,6 +471,20 @@ mod tests {
         let i = parse_issue(&bare, &LinearCfg::default(), false).unwrap();
         assert_eq!(i.repo_full, "", "no repository is known");
         assert!(!i.mine);
+    }
+
+    #[test]
+    fn merging_marks_an_issue_mine_when_it_is_in_a_mine_list_and_adds_each_once() {
+        let mut items: Vec<Item> = vec![];
+        let c = cfg();
+        merge(&mut items, &[issue_json()], &c, false);
+        assert!(!items[0].mine);
+        merge(&mut items, &[issue_json()], &c, true);
+        assert_eq!(items.len(), 1, "the same issue is not listed twice");
+        assert!(
+            items[0].mine,
+            "seen in the assignees list too, so it is yours"
+        );
     }
 
     #[test]

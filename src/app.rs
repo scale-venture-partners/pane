@@ -152,6 +152,8 @@ pub struct App {
     /// Filters of the issue and PR columns, and of the agents column.
     pub filters: [String; 2],
     pub agent_filter: String,
+    /// While set, every column shows only the chain around one issue, agent or PR.
+    pub focus: Option<nav::Focus>,
     /// Wakes the session importer, e.g. after a message was sent to a session.
     pub sessions_refresh: Arc<Notify>,
     /// The last prompt that was cancelled with text in it, offered again next time.
@@ -254,6 +256,7 @@ impl App {
             pane: Pane::Prs,
             filters: [String::new(), String::new()],
             agent_filter: String::new(),
+            focus: None,
             sessions_refresh: Arc::new(Notify::new()),
             draft: None,
             compose_chips: vec![],
@@ -1141,6 +1144,8 @@ impl App {
                 if !self.active_filter().is_empty() {
                     self.active_filter_mut().clear();
                     self.ensure_selection();
+                } else if self.focus.is_some() {
+                    self.toggle_focus();
                 } else if self.pane == Pane::Detail {
                     self.set_pane(self.last_list);
                 }
@@ -1213,6 +1218,7 @@ impl App {
             KeyCode::Char('x') if self.pane == Pane::Agents => self.end_agent(),
             KeyCode::Char('x') => self.confirm(Op::Close),
             KeyCode::Char('g') => self.open_goto(),
+            KeyCode::Char('z') => self.toggle_focus(),
             KeyCode::Char('p') => self.jump_pending(),
             KeyCode::Char('s') => self.message_only(),
             KeyCode::Char('n') => {
@@ -2444,6 +2450,101 @@ mod tests {
             .contains(&"SCA-6".to_string()));
         app.jump_to(Pane::Prs, "a1");
         assert_eq!(app.links.issues, ["lin-SCA-6"]);
+    }
+
+    #[tokio::test]
+    async fn focusing_on_an_agent_shows_just_it_its_issues_and_its_prs() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Agents, "on_issue");
+        let before = app.visible_agent_ids().len();
+        assert!(before > 1);
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.focus.as_ref().unwrap().agents, ["on_issue"]);
+        assert_eq!(app.visible_agent_ids(), ["on_issue"]);
+        let ids = |app: &App, t: Tab| -> Vec<String> {
+            app.visible_of(t).iter().map(|i| i.id.clone()).collect()
+        };
+        assert_eq!(
+            ids(&app, Tab::Issues),
+            ["i10"],
+            "its issue, not the other one"
+        );
+        assert_eq!(
+            ids(&app, Tab::Prs),
+            ["a2"],
+            "the PR that closes it, not a1 or b3"
+        );
+        press(&mut app, KeyCode::Char('z'));
+        assert!(app.focus.is_none());
+        assert_eq!(app.visible_agent_ids().len(), before);
+        assert!(app.visible_of(Tab::Prs).len() > 1);
+    }
+
+    #[tokio::test]
+    async fn focusing_on_a_pr_or_an_issue_keeps_its_chain() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Prs, "a2");
+        app.toggle_focus();
+        let f = app.focus.clone().unwrap();
+        assert_eq!(f.prs, ["a2"]);
+        assert_eq!(f.issues, ["i10"]);
+        assert!(f.agents.contains(&"on_pr".to_string()));
+        assert_eq!(f.label, "a#2");
+        app.toggle_focus();
+        app.jump_to(Pane::Issues, "i11");
+        app.toggle_focus();
+        let f = app.focus.clone().unwrap();
+        assert_eq!(f.issues, ["i11"]);
+        assert!(f.agents.is_empty() && f.prs.is_empty());
+        assert!(
+            app.visible_agent_ids().is_empty(),
+            "nothing is linked to i11"
+        );
+        assert_eq!(app.visible_of(Tab::Prs).len(), 0);
+    }
+
+    #[tokio::test]
+    async fn moving_inside_a_focus_stays_inside_it_and_esc_ends_it() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Issues, "i10");
+        app.toggle_focus();
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.visible_agent_ids().len(), 2, "both agents on the chain");
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j'));
+        assert!(app
+            .visible_agent_ids()
+            .contains(&app.agent_sel.clone().unwrap()));
+        assert!(app.focus.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.focus.is_none(), "esc widens again");
+    }
+
+    #[tokio::test]
+    async fn a_filter_is_cleared_before_the_focus_and_going_elsewhere_ends_the_focus() {
+        let mut app = linked_app();
+        app.jump_to(Pane::Issues, "i10");
+        app.toggle_focus();
+        app.filters[0] = "linear".into();
+        press(&mut app, KeyCode::Esc);
+        assert!(app.filters[0].is_empty() && app.focus.is_some());
+        app.jump_to(Pane::Prs, "a1");
+        assert!(
+            app.focus.is_none(),
+            "a1 is outside the focus, so the focus ends"
+        );
+        assert_eq!(app.selected.as_deref(), Some("a1"));
+    }
+
+    #[tokio::test]
+    async fn z_needs_something_selected() {
+        let mut app = loaded_app();
+        app.sel_pr = None;
+        app.selected = None;
+        app.pane = Pane::Issues;
+        press(&mut app, KeyCode::Char('z'));
+        assert!(app.focus.is_none());
+        assert!(app.status.as_ref().is_some_and(|s| s.error));
     }
 
     #[tokio::test]

@@ -64,7 +64,8 @@ repo_roots = ["~/code", "~/src"]
 # tables last, like the ones above.
 # [linear]
 # api_key_cmd = ["op", "read", "op://Private/Linear/credential"]
-# assigned_to_me = true
+# assigned_to_me = true   # the owner of the API key
+# assignees = ["me@example.com"]   # also these people's issues, by email
 # teams = ["SCA"]
 # [linear.team_repos]
 # SCA = "my-org/my-repo"

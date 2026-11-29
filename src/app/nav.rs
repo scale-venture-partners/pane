@@ -19,6 +19,16 @@ pub struct Links {
     pub prs: Vec<String>,
 }
 
+/// The chain a focus shows: one issue, agent or PR and everything linked to it.
+#[derive(Debug, Clone, Default)]
+pub struct Focus {
+    pub issues: Vec<String>,
+    pub agents: Vec<String>,
+    pub prs: Vec<String>,
+    /// What the focus is on, for the header.
+    pub label: String,
+}
+
 /// Drawing state of one item column.
 #[derive(Default)]
 pub struct ListPane {
@@ -82,6 +92,15 @@ impl App {
                 crate::gh::Source::Github => self.viewer.as_deref() == Some(i.author.as_str()),
             };
             if !mine {
+                return false;
+            }
+        }
+        if let Some(f) = &self.focus {
+            let ids = match tab {
+                Tab::Issues => &f.issues,
+                Tab::Prs => &f.prs,
+            };
+            if !ids.contains(&i.id) {
                 return false;
             }
         }
@@ -250,6 +269,53 @@ impl App {
             .unwrap_or(0);
         let next = (at + if forward { 1 } else { 2 }) % 3;
         self.set_pane(lists[next]);
+    }
+
+    /// `z`: narrow every column to the selected issue, agent or PR and what is linked to it, or
+    /// widen them again.
+    pub fn toggle_focus(&mut self) {
+        if self.focus.take().is_some() {
+            self.ensure_selection();
+            return;
+        }
+        let subject = self.subject_pane();
+        let (id, label) = match subject {
+            Pane::Issues => self
+                .sel_issue
+                .as_deref()
+                .and_then(|id| self.item_by_id(id))
+                .map(|i| (i.id.clone(), i.short())),
+            Pane::Prs => self
+                .sel_pr
+                .as_deref()
+                .and_then(|id| self.item_by_id(id))
+                .map(|i| (i.id.clone(), i.short())),
+            Pane::Agents => self.selected_agent().map(|a| {
+                (
+                    a.id.clone(),
+                    format!("{} {}", a.backend, crate::ui::truncate(&a.headline(), 40)),
+                )
+            }),
+            Pane::Detail => None,
+        }
+        .unzip();
+        let (Some(id), Some(label)) = (id, label) else {
+            self.set_status("select an issue, agent or PR to focus on", true);
+            return;
+        };
+        let mut f = Focus {
+            issues: self.links.issues.clone(),
+            agents: self.links.agents.clone(),
+            prs: self.links.prs.clone(),
+            label,
+        };
+        match subject {
+            Pane::Issues => f.issues.push(id),
+            Pane::Prs => f.prs.push(id),
+            _ => f.agents.push(id),
+        }
+        self.focus = Some(f);
+        self.ensure_selection();
     }
 
     /// Re-aligns the other columns to what is selected and refreshes the detail subject.
@@ -541,12 +607,14 @@ impl App {
                 };
                 if !self.visible_of(tab).iter().any(|i| i.id == id) {
                     self.filters[tab_idx(tab)].clear();
+                    self.focus = None;
                 }
                 self.set_sel(tab, Some(id.to_string()));
             }
             Pane::Agents => {
                 if !self.visible_agent_ids().iter().any(|a| a == id) {
                     self.agent_filter.clear();
+                    self.focus = None;
                 }
                 self.agent_sel = Some(id.to_string());
             }

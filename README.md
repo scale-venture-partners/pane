@@ -76,6 +76,7 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | `<` `>` `,` `.` | shrink / grow the focused column (you can also drag a border) |
 | `Tab` / `Shift+Tab` | next / previous of issues → agents → PRs |
 | `1` `2` `3` | jump to issues, agents, PRs |
+| `z` | **focus**: narrow every column to the selected issue, agent or PR and what is linked to it; `z` or `Esc` shows everything again |
 | `g` | **go to**: search issues, agents and PRs; with nothing typed, what is linked to the selection |
 | `p` | next agent that needs input |
 | `n` | new agent on the selected PR or issue: opens a prompt editor |
@@ -136,7 +137,8 @@ A `[linear]` table adds Linear as a second source of issues, in the same Issues 
 [linear]
 # The key comes from $LINEAR_API_KEY, or from a command (a password manager, say):
 # api_key_cmd = ["op", "read", "op://Private/Linear/credential"]
-assigned_to_me = true        # open issues assigned to you (the default)
+assigned_to_me = true        # open issues assigned to the owner of the API key (the default)
+assignees = ["me@example.com"]   # also the open issues assigned to these people (they count as yours)
 teams = ["SCA"]              # also every open issue of these teams
 [linear.team_repos]
 SCA = "my-org/my-repo"       # where agents work for a team's issues
@@ -146,6 +148,7 @@ SCA = "my-org/my-repo"       # where agents work for a team's issues
 - **Details:** the description, state, labels, assignee and comments of the selected issue.
 - **Actions:** `c` comments on the issue and `x` marks it done (it moves to the team's first completed state, after a confirmation). Approve, merge and the draft toggle are for GitHub PRs.
 - **Agents:** `n` on a Linear issue starts an agent in the repository the issue's attached PR, or `team_repos`, names; with neither, pane says what to set. The prompt gives the agent the issue's identifier and URL.
+- **Whose issues:** `assigned_to_me` is the owner of the API key. If the key belongs to a service account, list yourself in `assignees` by email and set `assigned_to_me = false`. `teams` adds every open issue of a team (up to 1,000 per query).
 - **Filters:** `i` (only mine) counts the issues assigned to you for Linear, and `/` filters by identifier and title like any other row.
 - **Needs:** `curl`, and a Linear API key (Linear: Settings → Security & access → Personal API keys).
 
@@ -161,7 +164,7 @@ pane is always four columns in the order of the work: **issues → agents → PR
 - the issue or PR an agent was started from, and the PRs it opens (links in its output);
 - for sessions started elsewhere: the PR whose branch the session's directory is on, and PR or issue links in the session's title and last reply.
 
-`g` opens **go to**: type words, a number (`#42`) or `owner/name#42` to find any issue, agent or PR, with `↑` `↓` and `Enter` to jump there; with nothing typed it lists what is linked to the current selection, so `g` `Enter` follows a link. The filter (`/`) narrows the focused column only.
+`z` **focuses**: from any issue, agent or PR it narrows all four columns to just that item and what is linked to it (an agent shows its issues and PRs; a PR its issues and agents; an issue its agents and PRs), with the header naming it and the column titles showing `shown/total`. `z` or `Esc` brings everything back. `g` opens **go to**: type words, a number (`#42`) or `owner/name#42` to find any issue, agent or PR, with `↑` `↓` and `Enter` to jump there; with nothing typed it lists what is linked to the current selection, so `g` `Enter` follows a link. The filter (`/`) narrows the focused column only.
 
 Agents are grouped by what needs you: **Needs input**, **Ready for review**, **Running**, **Done**; a finished agent whose PR (or whose issue's closing PR) is still open counts as ready for review. Each row starts with two letters for the CLI (`cc` Claude Code, `cx` Codex, `pi`). Selecting an agent shows its own details page (where it is linked, then its report or conversation), and actions such as approve and merge apply to its PR. Issue and PR rows show a marker (`?` needs input, a spinner while it runs, `✗` failed) when an agent is on them.
 
