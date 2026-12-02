@@ -2340,10 +2340,12 @@ mod tests {
         let mut issue = item("a", 10, 1);
         issue.id = "i10".into();
         issue.kind = Kind::Issue;
+        issue.updated_at = chrono::Utc::now();
         issue.url = "https://github.com/o/a/issues/10".into();
         let mut other = item("a", 11, 1);
         other.id = "i11".into();
         other.kind = Kind::Issue;
+        other.updated_at = chrono::Utc::now();
         other.url = "https://github.com/o/a/issues/11".into();
         app.issues = vec![issue, other];
         app.prs.iter_mut().find(|p| p.id == "a2").unwrap().closes = vec!["o/a#10".into()];
@@ -2467,6 +2469,7 @@ mod tests {
         let mut i = item("SCA", 1, 1);
         i.id = format!("lin-{ident}");
         i.kind = Kind::Issue;
+        i.updated_at = chrono::Utc::now();
         i.title = format!("linear {ident}");
         i.url = format!("https://linear.app/x/issue/{ident}");
         i.repo = ident.split('-').next().unwrap().into();
