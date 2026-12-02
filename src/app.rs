@@ -114,6 +114,8 @@ pub struct Acted {
 
 /// How long a locally known merge or close is trusted over GitHub's search index.
 const CLOSED_TRUST: Duration = Duration::from_secs(120);
+/// How long a merged or closed selected item lingers before the list moves on without you.
+const GHOST_TTL: Duration = Duration::from_secs(60);
 
 pub struct Status {
     pub text: String,
@@ -159,6 +161,7 @@ pub struct App {
     pub file_rows: Vec<u16>,
     /// The selected item after it left the open list; kept on screen until you move off it.
     pub ghost: Option<Item>,
+    ghost_since: Option<Instant>,
     pub agents: Vec<Agent>,
     pub pane: Pane,
     /// Filters of the issue and PR columns, and of the agents column.
@@ -294,6 +297,7 @@ impl App {
             diff_row: 0,
             file_rows: vec![],
             ghost: None,
+            ghost_since: None,
             agents: vec![],
             pane: Pane::Prs,
             filters: [String::new(), String::new()],
@@ -472,6 +476,15 @@ impl App {
         }
     }
 
+    /// Drops a lingering ghost after `GHOST_TTL` so an idle pane doesn't show a merged item forever.
+    fn expire_ghost(&mut self) {
+        let expired = self.ghost_since.is_some_and(|t| t.elapsed() > GHOST_TTL);
+        if expired && self.ghost_selected() {
+            self.drop_ghost_unless(None);
+            self.ensure_selection();
+        }
+    }
+
     fn drop_ghost_unless(&mut self, keep: Option<&str>) {
         let Some(g) = &self.ghost else { return };
         if keep == Some(g.id.as_str()) {
@@ -479,6 +492,7 @@ impl App {
         }
         let id = g.id.clone();
         self.ghost = None;
+        self.ghost_since = None;
         self.prs.retain(|i| i.id != id);
         self.issues.retain(|i| i.id != id);
     }
@@ -660,6 +674,7 @@ impl App {
             Msg::Term(Event::Paste(text)) => self.on_paste(text),
             Msg::Term(_) | Msg::Tick => {
                 self.frame = self.frame.wrapping_add(1);
+                self.expire_ghost();
                 if self
                     .status
                     .as_ref()
@@ -803,6 +818,7 @@ impl App {
                 i.gone = Some(label.to_string());
                 if self.selected.as_deref() == Some(acted.item_id.as_str()) {
                     self.ghost = Some(i.clone());
+                    self.ghost_since = Some(Instant::now());
                 }
             }
         }
@@ -917,7 +933,11 @@ impl App {
 
     /// Keeps the selected item on screen if the refresh dropped it from the open list.
     fn keep_ghost(&mut self, prev: Option<Item>) {
-        self.ghost = None;
+        let since = self.ghost.take().and_then(|g| {
+            let same = prev.as_ref().is_some_and(|p| p.id == g.id);
+            same.then_some(self.ghost_since).flatten()
+        });
+        self.ghost_since = None;
         let Some(mut item) = prev else { return };
         if let Some(listed) = self
             .prs
@@ -927,6 +947,7 @@ impl App {
         {
             if listed.gone.is_some() {
                 self.ghost = Some(listed.clone());
+                self.ghost_since = Some(since.unwrap_or_else(Instant::now));
             }
             return;
         }
@@ -937,6 +958,7 @@ impl App {
             gh::Kind::Issue => self.issues.push(item.clone()),
         }
         self.ghost = Some(item.clone());
+        self.ghost_since = Some(since.unwrap_or_else(Instant::now));
         if first_time {
             self.mark_stale(Some(&item.id));
         }
@@ -1775,6 +1797,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ghost_expires_when_left_idle() {
+        let mut app = loaded_app();
+        press(&mut app, KeyCode::Char('j'));
+        app.update(Msg::List(Ok(Snapshot {
+            prs: vec![item("a", 1, 1), item("b", 3, 3)],
+            issues: vec![],
+            rate_remaining: None,
+        })));
+        assert!(app.ghost_selected());
+        app.update(Msg::Tick);
+        assert!(app.ghost_selected());
+
+        app.ghost_since = Instant::now().checked_sub(GHOST_TTL + Duration::from_secs(1));
+        app.update(Msg::Tick);
+        assert!(app.ghost.is_none());
+        assert_eq!(app.visible_of(Tab::Prs).len(), 2);
+        assert!(app.selected.is_some());
+    }
+
+    #[tokio::test]
     async fn ghost_is_dropped_on_tab_switch() {
         let mut app = loaded_app();
         app.update(Msg::List(Ok(Snapshot {
@@ -2298,10 +2340,12 @@ mod tests {
         let mut issue = item("a", 10, 1);
         issue.id = "i10".into();
         issue.kind = Kind::Issue;
+        issue.updated_at = chrono::Utc::now();
         issue.url = "https://github.com/o/a/issues/10".into();
         let mut other = item("a", 11, 1);
         other.id = "i11".into();
         other.kind = Kind::Issue;
+        other.updated_at = chrono::Utc::now();
         other.url = "https://github.com/o/a/issues/11".into();
         app.issues = vec![issue, other];
         app.prs.iter_mut().find(|p| p.id == "a2").unwrap().closes = vec!["o/a#10".into()];
@@ -2425,6 +2469,7 @@ mod tests {
         let mut i = item("SCA", 1, 1);
         i.id = format!("lin-{ident}");
         i.kind = Kind::Issue;
+        i.updated_at = chrono::Utc::now();
         i.title = format!("linear {ident}");
         i.url = format!("https://linear.app/x/issue/{ident}");
         i.repo = ident.split('-').next().unwrap().into();
