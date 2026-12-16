@@ -2879,6 +2879,7 @@ mod tests {
         let mut issue = item("a", 9, 9);
         issue.id = "i9".into();
         issue.kind = Kind::Issue;
+        issue.updated_at = chrono::Utc::now();
         app.issues.push(issue);
         press(&mut app, KeyCode::Char('1'));
         press(&mut app, KeyCode::Char('n'));
