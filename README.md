@@ -83,6 +83,8 @@ With no config, pane shows open PRs and issues that involve you, plus PRs awaiti
 | --- | --- |
 | `↑` `↓` `j` `k` | move |
 | `←` `→` `h` `l` | move focus between the issues, agents, PRs and details columns |
+| `Home` `End` | first / last |
+| `Space` `b` (`PgDn` `PgUp`) | page down / up; in details, scroll them |
 | `Enter` | **talk**: on an agent, message it; on a PR or issue, message its agent or, with none, start one |
 | `Esc` | clear the focused column's filter, or return from the details to the column you came from |
 | `<` `>` `,` `.` | shrink / grow the focused column (you can also drag a border) |
